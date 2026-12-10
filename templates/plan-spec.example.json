@@ -1,0 +1,49 @@
+{
+  "contingency_multiplier": 1.25,
+  "mvp_milestones": ["M0", "M1"],
+  "tier_models": {
+    "TIER_PLAN_REVIEW": "synth-checkpoint-synth",
+    "TIER_CORE_SYSTEMS": "synth-high-cache-tier",
+    "TIER_BOUNDED_IMPL": "synth-parallel-impl-tier",
+    "TIER_DRIFT_AUDIT": "synth-checkpoint-synth",
+    "TIER_MECHANICAL": "synth-mechanical-tier",
+    "TIER_ADVERSARIAL_SEC": "synth-high-cache-tier",
+    "TIER_MECHANICAL_SEC": "synth-mechanical-tier"
+  },
+  "milestones": [
+    {
+      "id": "M0",
+      "tier_allocations": {
+        "TIER_PLAN_REVIEW": { "runs": 2 },
+        "TIER_CORE_SYSTEMS": { "runs": 6 },
+        "TIER_BOUNDED_IMPL": { "runs": 4 },
+        "TIER_MECHANICAL": { "runs": 8 },
+        "TIER_ADVERSARIAL_SEC": { "runs": 2, "use_p90": true }
+      }
+    },
+    {
+      "id": "M1",
+      "tier_allocations": {
+        "TIER_PLAN_REVIEW": { "runs": 2 },
+        "TIER_CORE_SYSTEMS": { "runs": 14 },
+        "TIER_BOUNDED_IMPL": { "runs": 18 },
+        "TIER_DRIFT_AUDIT": { "runs": 4 },
+        "TIER_MECHANICAL": { "runs": 25 },
+        "TIER_ADVERSARIAL_SEC": { "runs": 6, "use_p90": true },
+        "TIER_MECHANICAL_SEC": { "runs": 10 }
+      }
+    },
+    {
+      "id": "M2",
+      "tier_allocations": {
+        "TIER_PLAN_REVIEW": { "runs": 2 },
+        "TIER_CORE_SYSTEMS": { "runs": 10 },
+        "TIER_BOUNDED_IMPL": { "runs": 12 },
+        "TIER_DRIFT_AUDIT": { "runs": 3 },
+        "TIER_MECHANICAL": { "runs": 15 },
+        "TIER_ADVERSARIAL_SEC": { "runs": 4, "use_p90": true },
+        "TIER_MECHANICAL_SEC": { "runs": 8 }
+      }
+    }
+  ]
+}
