@@ -113,3 +113,10 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   DB handle; true isolation against untrusted code or PoCs requires OS/VM
   sandboxes on separate scratch hosts.
 - **License**: [MIT License](LICENSE).
+
+## How This Was Made
+
+Written with AI assistance in GitHub Copilot CLI, primarily claude-opus-5.5,
+with independent AI reviews by claude-fable-5.2 and gpt-6.2-astra and an
+AI-assisted security review before release. Human review: James Morris has
+reviewed it.
