@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 James Morris
 """Model-neutral usage-telemetry analyzer and plan-bound budget calculator.
 
 Ingests call-level or pre-aggregated usage records from CSV, JSONL, or an

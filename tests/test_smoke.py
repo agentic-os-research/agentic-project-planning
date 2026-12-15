@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 James Morris
 """Automated unit, CLI & governance-trigger tests for agentic-project-planning."""
 
 from __future__ import annotations

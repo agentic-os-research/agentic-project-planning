@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+-- Copyright (C) 2026 James Morris
 -- Durable, WAL-enabled SQLite schema for autonomous multi-agent PM governance.
 -- Note: Per-connection PRAGMAs (`foreign_keys = ON`, `busy_timeout = 5000`) must
 -- be enabled on every writer connection (`scripts/pm_ctl.py` enforces this).

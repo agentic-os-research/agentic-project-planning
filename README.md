@@ -112,7 +112,9 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   `pm-schema.sql` prevent accidental orchestration bugs when the PM holds the
   DB handle; true isolation against untrusted code or PoCs requires OS/VM
   sandboxes on separate scratch hosts.
-- **License**: [MIT License](LICENSE).
+- **License**: Copyright (C) 2026 James Morris. Licensed under the
+  [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+  Commits up to and including `8685bdd` were released under the MIT License.
 
 ## How This Was Made
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 James Morris
 """Deterministic, fail-closed confidential identifier redactor (`Unlisted-1..N`).
 
 Replaces literal confidential strings (longest match first) in a staged text

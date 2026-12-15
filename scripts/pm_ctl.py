@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 James Morris
 """Reference SQLite state controller, verification runner & audit-log CLI (`pm_ctl.py`).
 
 Provides the single write path for PM state transitions, enforcing per-connection
