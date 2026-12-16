@@ -1,7 +1,15 @@
 __pycache__/
 *.py[cod]
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+audit*.jsonl
+pm/state/
 *.tmp
 *.swp
 *~

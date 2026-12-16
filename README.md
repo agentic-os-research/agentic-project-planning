@@ -38,16 +38,23 @@ five repeatable places:
   `TIER_ADVERSARIAL_SEC`, `TIER_MECHANICAL_SEC`) and tracks **credits per
   independently accepted task** and **first-pass merge yield** (`v_model_efficacy`).
 - **Reference Governance Schema & CLI (`templates/pm-schema.sql`, `scripts/pm_ctl.py`)**:
-  Enforces cycle-free task dependencies, lease generations, matching
-  `verified_sha == commit_sha`, distinct-family diff review before `MERGED`,
-  automatic 3-strike `ESCALATED` tripwires, monotonic `merge_seq` drift-audit
-  watermarks (with a `remediates_review_id` deadlock escape), and human
-  milestone `CONTINUE | RESCOPE | PAUSE | KILL` gates.
+  Checks cycle-free task dependencies, lease generations, and that the merged
+  commit is the verified one, identified by its full commit ID (never a branch
+  name). `verify --require-git` runs the task's check in a fresh export of that
+  commit. A merge needs a passing diff review from a model and family that never
+  authored the task, and any rejection of the current attempt blocks it. Three
+  failures lock a task as `ESCALATED` until a resolution is recorded. A failed
+  drift audit blocks further implementation merges until bounded remediation
+  lands and a newer audit passes. The next milestone opens only on a
+  `CONTINUE` decision recorded after the previous one is `COMPLETED`.
 - **Deterministic Identifier Redactor (`scripts/redact_identifiers.py`)**:
   Replaces confidential or non-public model/environment identifiers with stable
-  `Unlisted-1..N` aliases in staged text exports. It rejects Git metadata,
-  symlinks, binary/opaque content, and unsupported encodings; validates JSON
-  detected from content; and scans embedded base64 text for leftovers.
+  `Unlisted-1..N` aliases in staged text exports, then refuses to write if the
+  scrub pattern still matches the text, a normalized or unescaped form of it,
+  JSON values, or base64 payloads. It rejects what it cannot inspect: Git
+  metadata, symlinks, special or oversized files, binary content, invisible
+  characters, and unreadable encodings. Encoding detection is heuristic; see
+  the limitations below.
 
 ## Repository Map
 
@@ -93,7 +100,14 @@ model labels:
 
 ### 3. Bootstrap & Verify a Local PM Ledger
 
-`python3 scripts/pm_ctl.py --db /tmp/demo-pm.sqlite init --schema templates/pm-schema.sql`
+`python3 scripts/pm_ctl.py --db ~/.local/state/demo-pm/pm.sqlite init`
+
+Keep the ledger in a directory only you can write. `pm_ctl.py` creates it with
+owner-only permissions and refuses shared locations such as `/tmp`, an existing
+file, or a ledger whose schema differs from `templates/pm-schema.sql`. To carry
+an older ledger forward, run
+`python3 scripts/pm_ctl.py --db <new-ledger> migrate --from <old-ledger>`; the
+old file is only read.
 
 Install into your agent platform's skill directory (`<SKILLS_DIR>`):
 
@@ -109,9 +123,24 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   worktree + SQLite governance pays off only on multi-milestone, multi-stream
   efforts.
 - **Cooperative Tripwires vs. Sandbox Security**: SQLite triggers in
-  `pm-schema.sql` prevent accidental orchestration bugs when the PM holds the
-  DB handle; true isolation against untrusted code or PoCs requires OS/VM
+  `pm-schema.sql` catch orchestration mistakes when the PM holds the DB handle.
+  They are not a security boundary: any process that can write the ledger file
+  can bypass them, `decided_by` and reviewer labels are attestations the
+  database cannot authenticate, and `verification_cmd` runs with the
+  orchestrator's privileges. Isolating untrusted code or PoCs requires OS/VM
   sandboxes on separate scratch hosts.
+- **Git Integration Limits**: `pm_ctl.py` reads candidates with Git plumbing and
+  disables hooks and helpers for its own Git commands, but workers that share
+  the repository's Git directory can still move branches themselves. Integrate
+  in a repository only the orchestrator can write (ideally bare). `verify
+  --in-place` and verification without `--require-git` do not bind the check to
+  committed bytes; the mode used is stored with the task.
+- **Redactor Limits**: The redactor finds identifiers in plain, escaped,
+  normalized, JSON, and base64 forms. It cannot recognise every encoding
+  (encryption, compression, custom alphabets), so a clean result means no known
+  form was found. Run it on a private copy that nothing else writes to, and
+  pass confidential patterns with `--scrub-regex-file` rather than on the
+  command line.
 - **License**: Copyright (C) 2026 James Morris. Licensed under the
   [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
   Commits up to and including `8685bdd` were released under the MIT License.
@@ -122,3 +151,9 @@ Written with AI assistance in GitHub Copilot CLI, primarily claude-opus-5.5,
 with independent AI reviews by claude-fable-5.2 and gpt-6.2-astra and an
 AI-assisted security review before release. Human review: James Morris has
 reviewed it.
+
+Schema version 2 and the hardened controller, redactor, and calibrator respond
+to a multi-model static security review of commit `150d8f3` run on 2026-12-15
+(three scanning models, two of them unlisted, plus a consolidation pass; 17
+findings). The fixes were written by claude-fable-5.2 in GitHub Copilot CLI and
+reviewed by gemini-4-neon. Human review of these changes: pending.

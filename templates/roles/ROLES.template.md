@@ -8,6 +8,8 @@ when initializing a Ceremony-Level-2 or Level-3 project:
      transitions, verification execution, review dispatch, serialized rebasing /
      integration checks, and `HANDOFF.md` updates.
    - Never edits production source files or records a review verdict.
+   - Holds the only write access to the PM ledger and to the integration
+     repository; workers hand over full commit IDs, never branch names.
 2. **`systems-architect` (`TIER_CORE_SYSTEMS`, write-scoped to ADRs & M0 skeletons)**:
    - Authors `ADR-*.md` and lands the single Milestone 0 skeleton commit pinning
      trait signatures, workspace manifests, and lint/ratchet tables before

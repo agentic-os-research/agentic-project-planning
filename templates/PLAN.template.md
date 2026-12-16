@@ -63,7 +63,7 @@
 | **M3: Hardening, Scaling & Benchmarks** | `<N>` | `<R / C>` | `<HRS>` | `<BASE>` | `<BUF>` | `0` |
 | **Project Total** | **`<N>`** | **`<R / C>`** | **`<HRS>`** | **`<BASE>`** | **`<BUF>`** | **`0`** |
 
-> **Human Checkpoint Rule**: Advancing from `M(k)` to `M(k+1)` requires closing or explicitly deferring `M(k)` opens and recording a `CONTINUE` (or `RESCOPE` / `PAUSE` / `KILL`) decision in `checkpoints`.
+> **Human Checkpoint Rule**: Advancing from `M(k)` to `M(k+1)` requires closing or explicitly deferring `M(k)` opens, marking `M(k)` `COMPLETED`, and then recording a `CONTINUE` decision in `checkpoints` (a `RESCOPE`, `PAUSE`, or `KILL` decision keeps `M(k+1)` closed). Approvals recorded before or during the milestone do not count.
 
 ---
 

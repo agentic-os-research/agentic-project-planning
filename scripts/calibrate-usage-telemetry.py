@@ -175,6 +175,35 @@ def parse_int(val: object, default: int = 0) -> int:
     return i
 
 
+def spec_count(value: object, where: str) -> int:
+    """Parse a plan-spec allocation as a non-negative whole number, never truncating."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{where} must be a non-negative whole number, got {value!r}")
+    if isinstance(value, float) and (not math.isfinite(value) or value != int(value)):
+        raise ValueError(f"{where} must be a non-negative whole number, got {value!r}")
+    count = int(value)
+    if count < 0:
+        raise ValueError(f"{where} must be a non-negative whole number, got {value!r}")
+    return count
+
+
+def spec_number(value: object, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{where} must be a number, got {value!r}")
+    return float(value)
+
+
+def safe_text(value: object) -> str:
+    """Escape control and invisible characters so untrusted labels cannot rewrite the terminal."""
+    out = []
+    for ch in str(value):
+        if ch.isprintable():
+            out.append(ch)
+        else:
+            out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+    return "".join(out)
+
+
 def row_to_raw(row: dict[str, object], cost_scale: float) -> RawRecord:
     model_val = row.get("model") or row.get("model_id")
     if not model_val or not str(model_val).strip():
@@ -193,6 +222,11 @@ def row_to_raw(row: dict[str, object], cost_scale: float) -> RawRecord:
         credits = raw_credits / cost_scale
         if credits < 0:
             raise ValueError(f"'credits' cannot be negative: {credits}")
+        if priced_calls == 0 and credits > 0:
+            raise ValueError(
+                f"'credits' ({credits}) reported with priced_calls = 0; credits must be "
+                "attributed to at least one priced call"
+            )
 
     raw_in = parse_int(row.get("input_tokens"), 0)
     c_read = parse_int(row.get("cache_read_tokens"), 0)
@@ -426,13 +460,29 @@ def compute_plan_projection(
     allow_unpriced: bool,
 ) -> dict[str, object]:
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    tier_bindings: dict[str, str] = spec["tier_models"]
-    contingency = float(spec.get("contingency_multiplier", 1.25))
+    if not isinstance(spec, dict):
+        raise ValueError("plan spec must be a JSON object")
+    tier_bindings = spec.get("tier_models")
+    if not isinstance(tier_bindings, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in tier_bindings.items()
+    ):
+        raise ValueError("tier_models must map tier names to non-empty model names")
+    contingency = spec_number(spec.get("contingency_multiplier", 1.25), "contingency_multiplier")
     if not math.isfinite(contingency) or contingency < 1.0:
         raise ValueError("contingency_multiplier must be finite and >= 1.0")
 
-    defined_ms_ids = {ms["id"] for ms in spec["milestones"]}
-    mvp_milestones = set(spec.get("mvp_milestones", []))
+    milestones = spec.get("milestones")
+    if not isinstance(milestones, list) or not all(
+        isinstance(ms, dict) and isinstance(ms.get("id"), str) and ms["id"] for ms in milestones
+    ):
+        raise ValueError("milestones must be a list of objects with a non-empty string id")
+    defined_ms_ids = {ms["id"] for ms in milestones}
+    if len(defined_ms_ids) != len(milestones):
+        raise ValueError("milestones contains duplicate ids")
+    mvp_list = spec.get("mvp_milestones", [])
+    if not isinstance(mvp_list, list) or not all(isinstance(m, str) for m in mvp_list):
+        raise ValueError("mvp_milestones must be a list of milestone ids")
+    mvp_milestones = set(mvp_list)
     unknown_mvp = mvp_milestones - defined_ms_ids
     if unknown_mvp:
         raise ValueError(f"mvp_milestones references undefined milestone IDs: {sorted(unknown_mvp)}")
@@ -444,7 +494,7 @@ def compute_plan_projection(
     any_incomplete = False
     mvp_incomplete = False
 
-    for ms in spec["milestones"]:
+    for ms in milestones:
         ms_id = ms["id"]
         ms_credits = 0.0
         ms_direct_calls = 0
@@ -452,34 +502,42 @@ def compute_plan_projection(
         ms_runs = 0
         missing_tiers: list[str] = []
         alloc_map = ms.get("tier_allocations") or ms.get("tier_calls") or {}
+        if not isinstance(alloc_map, dict):
+            raise ValueError(f"tier_allocations must be an object in {ms_id}")
         for tier, alloc in alloc_map.items():
             raw_model = tier_bindings.get(tier)
             if not raw_model:
                 raise ValueError(f"Tier '{tier}' missing from tier_models")
             lookup = alias_map.get(raw_model, raw_model)
             st = by_name.get(lookup)
-            mult = float(alloc.get("multiplier", 1.0)) if isinstance(alloc, dict) else 1.0
+            mult = (
+                spec_number(alloc.get("multiplier", 1.0), f"multiplier in {ms_id}/{tier}")
+                if isinstance(alloc, dict)
+                else 1.0
+            )
             if not math.isfinite(mult) or mult < 1.0:
                 raise ValueError(f"multiplier must be finite and >= 1.0 in {ms_id}/{tier}")
 
             if isinstance(alloc, dict) and "runs" in alloc:
-                runs = int(alloc["runs"])
-                if runs < 0:
-                    raise ValueError(f"Negative runs in {ms_id}/{tier}")
+                runs = spec_count(alloc["runs"], f"runs in {ms_id}/{tier}")
                 ms_runs += runs
                 if st and st.run_count > 0:
                     ms_est_calls_from_runs += int(round(runs * (sum(st.run_calls.values()) / st.run_count)))
                 _, _, cr_mean, _, cr_p90 = st.run_percentiles_and_mean() if st else (None, None, None, None, None)
-                use_p90 = bool(alloc.get("use_p90", False))
+                use_p90 = alloc.get("use_p90", False)
+                if not isinstance(use_p90, bool):
+                    raise ValueError(f"use_p90 must be true or false in {ms_id}/{tier}")
                 unit_run_cr = cr_p90 if use_p90 else cr_mean
                 if unit_run_cr is None:
                     missing_tiers.append(tier)
                 else:
                     ms_credits += runs * unit_run_cr * mult
             else:
-                calls = int(alloc["calls"] if isinstance(alloc, dict) else alloc)
-                if calls < 0:
-                    raise ValueError(f"Negative calls in {ms_id}/{tier}")
+                if isinstance(alloc, dict) and "calls" not in alloc:
+                    raise ValueError(f"Allocation in {ms_id}/{tier} needs 'runs' or 'calls'")
+                calls = spec_count(
+                    alloc["calls"] if isinstance(alloc, dict) else alloc, f"calls in {ms_id}/{tier}"
+                )
                 ms_direct_calls += calls
                 if st is None or st.avg_credits_per_call is None:
                     missing_tiers.append(tier)
@@ -594,7 +652,7 @@ def render_text(report: dict[str, object]) -> None:
         else:
             rcr = "N/A"
         print(
-            f"{m['model']:<26} {m['calls']:>7} {m['runs']:>5} "
+            f"{safe_text(m['model']):<26} {m['calls']:>7} {m['runs']:>5} "
             f"{m['cache_read_pct']:>6.1f}% {m['cache_write_pct']:>6.1f}% "
             f"{m['avg_gross_input_k']:>7.1f} {cpc:>9} {rcr:>21}  {m['diagnostic']}"
         )
@@ -607,8 +665,9 @@ def render_text(report: dict[str, object]) -> None:
             if ms["complete"]:
                 b_str = f"base={ms['base_credits']:>10,.1f}  buffered={ms['buffered_credits']:>10,.1f}"
             else:
-                b_str = f"base=INCOMPLETE (known={ms['known_base_credits']:,.1f}) [UNPRICED: {','.join(ms['unpriced_tiers'])}]"
-            print(f"  {ms['id']:<8} runs={ms['runs']:>4} est_calls={tot_calls:>6}  {b_str}")
+                unpriced = ",".join(safe_text(t) for t in ms["unpriced_tiers"])
+                b_str = f"base=INCOMPLETE (known={ms['known_base_credits']:,.1f}) [UNPRICED: {unpriced}]"
+            print(f"  {safe_text(ms['id']):<8} runs={ms['runs']:>4} est_calls={tot_calls:>6}  {b_str}")
         if proj["mvp_base_credits"] is not None and proj["known_mvp_base_credits"] > 0:
             print(
                 f"  MVP Subtotal                      base={proj['mvp_base_credits']:>10,.1f}  "

@@ -4,9 +4,26 @@
 """Deterministic, fail-closed confidential identifier redactor (`Unlisted-1..N`).
 
 Replaces literal confidential strings (longest match first) in a staged text
-export, validates JSON detected from content, and fails closed without modifying
-any file if a case-insensitive scrub regex remains. Git metadata, symlinks,
-binary/opaque files, and unsupported text encodings are rejected.
+export, then refuses to write anything if a case-insensitive scrub regex still
+matches a file name, the text, or any of these derived views of it: Unicode
+NFKC form, text with invisible characters removed, text with `\\uXXXX`, `\\xXX`,
+percent and HTML-entity escapes decoded (repeatedly, to a fixed bound), JSON
+keys and values, and base64 payloads (wrapped, nested, UTF-8 or UTF-16).
+
+Anything that cannot be inspected is rejected rather than reported clean: Git
+metadata, symlinks, special files, oversized files, binary or opaque content,
+unsupported encodings, invisible format characters, and base64 that decodes to
+non-text data or nests beyond the inspection bound.
+
+The tree is read and rewritten through directory handles that never follow
+symlinks, each file's identity is rechecked before replacement, and the tree
+is scanned again after writing. Stage the export in a private directory that
+no other user or process can write to; the handles limit, but cannot remove,
+the damage a concurrent writer can do.
+
+Base64 detection is heuristic. It cannot recognise every possible encoding of
+an identifier (encryption, compression inside text, custom alphabets), so
+treat a clean result as "no known encoding found", not as proof.
 """
 
 from __future__ import annotations
@@ -14,12 +31,16 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import html
 import json
 import os
 import re
+import secrets
+import stat
 import sys
-import tempfile
 import unicodedata
+import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -36,10 +57,26 @@ OPAQUE_FORMATS = (
     (b"7z\xbc\xaf\x27\x1c", "7-Zip"),
     (b"%PDF-", "PDF"),
 )
-BASE64_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_-]{12,}={0,2})(?![A-Za-z0-9+/_=-])"
-)
 ALLOWED_CONTROL_CHARACTERS = {"\t", "\n", "\r", "\f"}
+# Invisible or direction-changing code points that can hide an identifier from a
+# literal match while leaving it readable: format (Cf), surrogate (Cs), private
+# use (Co) and unassigned (Cn) characters.
+REJECTED_CATEGORIES = {"Cf", "Cs", "Co", "Cn"}
+
+DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_DECODE_DEPTH = 4
+MAX_ESCAPE_LAYERS = 6
+MAX_JSON_NESTING = 8
+MAX_DECODE_ATTEMPTS = 2_000_000
+
+BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
+BASE64_WRAPPED = re.compile(
+    r"(?:[A-Za-z0-9+/_-]{16,}={0,2}[ \t]*\r?\n[ \t]*)+[A-Za-z0-9+/_-]+={0,2}"
+)
+ESCAPE_SEQUENCE = re.compile(
+    r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}"
+)
 
 
 class UnsupportedContentError(ValueError):
@@ -50,20 +87,81 @@ class OpaqueContentError(UnsupportedContentError):
     pass
 
 
-def json_contains_scrub(pattern: re.Pattern[str], obj: object) -> bool:
-    if isinstance(obj, str):
-        return bool(pattern.search(obj))
-    if isinstance(obj, list):
-        return any(json_contains_scrub(pattern, item) for item in obj)
-    if isinstance(obj, dict):
-        return any(
-            json_contains_scrub(pattern, k) or json_contains_scrub(pattern, v)
-            for k, v in obj.items()
-        )
-    return False
+@dataclass
+class Limits:
+    max_file_bytes: int
+    max_total_bytes: int
+    allow_undecodable_base64: bool
+    attempts: int = 0
+    total_bytes: int = 0
 
 
-def parse_json_documents(path: Path, text: str) -> list[object] | None:
+@dataclass
+class FileRecord:
+    parts: tuple[str, ...]
+    identity: tuple[int, int, int, int]
+    mode: int
+    atime_ns: int
+    mtime_ns: int
+    new_bytes: bytes | None
+
+
+def strip_invisible(text: str) -> str:
+    return "".join(
+        ch
+        for ch in text
+        if ch in ALLOWED_CONTROL_CHARACTERS
+        or unicodedata.category(ch) not in ({"Cc", "Mn", "Me"} | REJECTED_CATEGORIES)
+    )
+
+
+def decode_escapes(text: str) -> str:
+    """Decode escape notations layer by layer; fail closed if layers never settle."""
+
+    def repl(match: re.Match[str]) -> str:
+        digits = next(group for group in match.groups() if group is not None)
+        code = int(digits, 16)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return match.group(0)
+        return chr(code)
+
+    current = text
+    for _ in range(MAX_ESCAPE_LAYERS):
+        step = ESCAPE_SEQUENCE.sub(repl, current)
+        step = html.unescape(urllib.parse.unquote(step, errors="strict") if "%" in step else step)
+        if step == current:
+            return current
+        current = step
+    raise UnsupportedContentError("Escape sequences nest too deeply to inspect")
+
+
+def comparison_views(text: str) -> list[str]:
+    """Return the text plus normalized shadows that the scrub regex must also miss."""
+    views = [text]
+
+    def add(candidate: str) -> None:
+        if candidate not in views:
+            views.append(candidate)
+
+    try:
+        unescaped = decode_escapes(text)
+    except UnicodeDecodeError:
+        unescaped = text
+    for base in (text, unescaped):
+        add(base)
+        stripped = strip_invisible(base)
+        add(stripped)
+        add(unicodedata.normalize("NFKC", base))
+        add(unicodedata.normalize("NFKC", stripped))
+        add(strip_invisible(unicodedata.normalize("NFKD", base)))
+    return views
+
+
+def text_matches(pattern: re.Pattern[str], text: str) -> bool:
+    return any(pattern.search(view) for view in comparison_views(text))
+
+
+def parse_json_documents(name: str, text: str) -> list[object] | None:
     def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
         seen: set[str] = set()
         out: dict[str, object] = {}
@@ -74,14 +172,17 @@ def parse_json_documents(path: Path, text: str) -> list[object] | None:
             out[k] = v
         return out
 
+    suffix = Path(name).suffix.lower()
     stripped = text.strip()
     if not stripped:
-        if path.suffix.lower() in JSON_SUFFIXES:
+        if suffix in JSON_SUFFIXES:
             raise ValueError("Empty JSON file")
         return None
 
     try:
         return [json.loads(stripped, object_pairs_hook=no_duplicate_keys)]
+    except RecursionError as exc:
+        raise ValueError("JSON nests too deeply to inspect") from exc
     except (json.JSONDecodeError, ValueError):
         pass
 
@@ -92,19 +193,24 @@ def parse_json_documents(path: Path, text: str) -> list[object] | None:
             for line in lines:
                 documents.append(json.loads(line, object_pairs_hook=no_duplicate_keys))
             return documents
+        except RecursionError as exc:
+            raise ValueError("JSON nests too deeply to inspect") from exc
         except (json.JSONDecodeError, ValueError):
             pass
 
-    if path.suffix.lower() in JSON_SUFFIXES or stripped[0] in "[{":
+    if suffix in JSON_SUFFIXES or stripped[0] in "[{":
         raise ValueError("Invalid JSON or JSONL content")
     return None
 
 
-def decode_supported_text(data: bytes) -> tuple[str, str]:
+def check_opaque(data: bytes) -> None:
     for magic, label in OPAQUE_FORMATS:
         if data.startswith(magic):
             raise OpaqueContentError(f"Unsupported opaque format: {label}")
 
+
+def decode_supported_text(data: bytes) -> tuple[str, str]:
+    check_opaque(data)
     try:
         if data.startswith(b"\xef\xbb\xbf"):
             text, encoding = data.decode("utf-8-sig"), "utf-8-sig"
@@ -117,11 +223,15 @@ def decode_supported_text(data: bytes) -> tuple[str, str]:
     except UnicodeDecodeError as exc:
         raise UnsupportedContentError("Only UTF-8 or BOM-marked UTF-16 text is supported") from exc
 
-    if any(
-        unicodedata.category(char) == "Cc" and char not in ALLOWED_CONTROL_CHARACTERS
-        for char in text
-    ):
-        raise UnsupportedContentError("Text contains unsupported control characters")
+    for char in text:
+        category = unicodedata.category(char)
+        if category == "Cc" and char not in ALLOWED_CONTROL_CHARACTERS:
+            raise UnsupportedContentError("Text contains unsupported control characters")
+        if category in REJECTED_CATEGORIES:
+            raise UnsupportedContentError(
+                "Text contains invisible, private-use, or unassigned characters "
+                f"(U+{ord(char):04X}); remove them before export"
+            )
     return text, encoding
 
 
@@ -133,57 +243,230 @@ def encode_supported_text(text: str, encoding: str) -> bytes:
     return text.encode(encoding)
 
 
+def base64_candidates(text: str) -> list[tuple[str, bool]]:
+    """Return (token, primary) pairs worth decoding.
+
+    Primary tokens are whole runs and re-joined wrapped blocks. Derived tokens
+    (suffixes after a separator, shifted alignments) recover a payload whose
+    start was absorbed into neighbouring text; they are searched but, being
+    guesses, never trigger the fail-closed "cannot inspect" rule.
+    """
+    found: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+
+    def add(token: str, primary: bool) -> None:
+        if len(token.rstrip("=")) >= 8 and token not in seen:
+            seen.add(token)
+            found.append((token, primary))
+
+    for match in BASE64_WRAPPED.finditer(text):
+        add(re.sub(r"\s+", "", match.group(0)), True)
+    for match in BASE64_RUN.finditer(text):
+        run = match.group(0)
+        add(run, True)
+        # A run can absorb a non-base64 prefix that ends in '/', '-' or '_' (URL
+        # paths, flag names); every suffix after such a separator is a candidate.
+        cuts = [i + 1 for i, ch in enumerate(run) if ch in "/-_"][:16]
+        for cut in cuts:
+            add(run[cut:], False)
+        body = run.rstrip("=")
+        for offset in (1, 2, 3):
+            add(body[offset:], False)
+    return found
+
+
 def decode_base64_token(token: str) -> list[bytes]:
     unpadded = token.rstrip("=")
-    if len(unpadded) < 12 or len(unpadded) % 4 == 1:
+    if len(unpadded) < 8:
         return []
-    padded = unpadded + ("=" * (-len(unpadded) % 4))
-    variants: list[bytes | None] = [None]
-    if "-" in token or "_" in token:
-        variants.append(b"-_")
-
     decoded: list[bytes] = []
-    for altchars in variants:
-        try:
-            payload = base64.b64decode(padded, altchars=altchars, validate=True)
-        except (binascii.Error, ValueError):
-            continue
-        if payload and payload not in decoded:
-            decoded.append(payload)
+    for trim in (0, 1) if len(unpadded) % 4 == 1 else (0,):
+        body = unpadded[: len(unpadded) - trim]
+        padded = body + ("=" * (-len(body) % 4))
+        variants: list[bytes | None] = [None]
+        if "-" in body or "_" in body:
+            variants.append(b"-_")
+        for altchars in variants:
+            try:
+                payload = base64.b64decode(padded, altchars=altchars, validate=True)
+            except (binascii.Error, ValueError):
+                continue
+            if payload and payload not in decoded:
+                decoded.append(payload)
     return decoded
 
 
-def encoded_content_contains_scrub(
-    pattern: re.Pattern[str], text: str, depth: int = 0
-) -> bool:
-    if depth >= 2:
-        return False
+def payload_texts(payload: bytes) -> list[str]:
+    """Decode a base64 payload as UTF-8 and, when it looks like it, UTF-16."""
+    texts: list[str] = []
+    candidates = [(payload, "utf-8")]
+    if payload.startswith(b"\xef\xbb\xbf"):
+        candidates = [(payload[3:], "utf-8")]
+    elif payload.startswith(b"\xff\xfe"):
+        candidates = [(payload[2:], "utf-16-le")]
+    elif payload.startswith(b"\xfe\xff"):
+        candidates = [(payload[2:], "utf-16-be")]
+    elif b"\x00" in payload and len(payload) % 2 == 0:
+        candidates += [(payload, "utf-16-le"), (payload, "utf-16-be")]
+    for data, encoding in candidates:
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if text and text not in texts:
+            texts.append(text)
+    return texts
 
-    for match in BASE64_TOKEN.finditer(text):
-        token = match.group(1)
+
+def looks_like_deliberate_base64(token: str) -> bool:
+    """Tell encoded binary apart from paths, identifiers and hex digests.
+
+    Random base64 mixes upper case, lower case and digits evenly; file paths,
+    hyphenated names and hexadecimal digests do not.
+    """
+    body = token.rstrip("=")
+    if len(body) < 16:
+        return False
+    mixed_case = any(ch.isupper() for ch in body) and any(ch.islower() for ch in body)
+    if token.endswith("=") and len(token) % 4 == 0:
+        # Padding alone is not enough: `some_name=` in code or configuration
+        # also ends in '=' at a multiple of four.
+        return mixed_case and any(ch.isdigit() or ch in "+/" for ch in body)
+    if len(body) < 32:
+        return False
+    upper = sum(ch.isupper() for ch in body) / len(body)
+    lower = sum(ch.islower() for ch in body) / len(body)
+    digits = sum(ch.isdigit() for ch in body)
+    return upper >= 0.2 and lower >= 0.2 and digits >= 2
+
+
+def encoded_content_contains_scrub(
+    pattern: re.Pattern[str], text: str, limits: Limits, depth: int = 0
+) -> bool:
+    """Return True if a base64 payload in `text` matches; raise if it cannot be inspected."""
+    for token, primary in base64_candidates(text):
+        limits.attempts += 1
+        if limits.attempts > MAX_DECODE_ATTEMPTS:
+            raise UnsupportedContentError("Too many encoded candidates to inspect")
+        deliberate = primary and looks_like_deliberate_base64(token)
         for payload in decode_base64_token(token):
             try:
-                decoded, _ = decode_supported_text(payload)
+                check_opaque(payload)
             except OpaqueContentError:
-                if token.endswith("=") or any(char.isdigit() for char in token):
+                if primary and len(token.rstrip("=")) >= 16:
                     raise
                 continue
-            except UnsupportedContentError:
+            texts = payload_texts(payload)
+            if not texts:
+                if deliberate and not limits.allow_undecodable_base64:
+                    raise OpaqueContentError(
+                        "Base64 content decodes to non-text data that cannot be inspected "
+                        "(remove it, or pass --allow-undecodable-base64 to accept the risk)"
+                    )
                 continue
-
-            if pattern.search(decoded):
-                return True
-            try:
-                documents = parse_json_documents(Path("encoded"), decoded)
-            except ValueError:
-                documents = None
-            if documents is not None and any(
-                json_contains_scrub(pattern, document) for document in documents
-            ):
-                return True
-            if encoded_content_contains_scrub(pattern, decoded, depth + 1):
-                return True
+            for decoded in texts:
+                if text_matches(pattern, decoded):
+                    return True
+                if json_text_contains_scrub(pattern, decoded, limits, depth + 1):
+                    return True
+                if depth + 1 >= MAX_DECODE_DEPTH:
+                    if deliberate and any(
+                        payload_texts(inner)
+                        for nested, nested_primary in base64_candidates(decoded)
+                        if nested_primary and looks_like_deliberate_base64(nested)
+                        for inner in decode_base64_token(nested)
+                    ):
+                        raise UnsupportedContentError("Base64 nests too deeply to inspect")
+                    continue
+                if encoded_content_contains_scrub(pattern, decoded, limits, depth + 1):
+                    return True
     return False
+
+
+def json_value_contains_scrub(
+    pattern: re.Pattern[str], obj: object, limits: Limits, depth: int
+) -> bool:
+    if isinstance(obj, str):
+        if text_matches(pattern, obj):
+            return True
+        if json_text_contains_scrub(pattern, obj, limits, depth + 1):
+            return True
+        return encoded_content_contains_scrub(pattern, obj, limits)
+    if isinstance(obj, list):
+        return any(json_value_contains_scrub(pattern, item, limits, depth) for item in obj)
+    if isinstance(obj, dict):
+        return any(
+            json_value_contains_scrub(pattern, k, limits, depth)
+            or json_value_contains_scrub(pattern, v, limits, depth)
+            for k, v in obj.items()
+        )
+    return False
+
+
+def json_text_contains_scrub(
+    pattern: re.Pattern[str], text: str, limits: Limits, depth: int
+) -> bool:
+    """Scan JSON serialized inside a string (for example tool-call arguments)."""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in '[{"':
+        return False
+    try:
+        nested = json.loads(stripped)
+    except RecursionError as exc:
+        raise UnsupportedContentError("JSON nests too deeply to inspect") from exc
+    except (json.JSONDecodeError, ValueError):
+        return False
+    if depth >= MAX_JSON_NESTING:
+        raise UnsupportedContentError("Serialized JSON nests too deeply to inspect")
+    return json_value_contains_scrub(pattern, nested, limits, depth)
+
+
+def embedded_json_contains_scrub(pattern: re.Pattern[str], text: str, limits: Limits) -> bool:
+    """Scan JSON fragments that follow a prefix (log lines, Markdown code blocks)."""
+    decoder = json.JSONDecoder()
+    index = 0
+    while True:
+        starts = [pos for pos in (text.find("{", index), text.find("[", index)) if pos != -1]
+        if not starts:
+            return False
+        start = min(starts)
+        try:
+            fragment, end = decoder.raw_decode(text, start)
+        except RecursionError as exc:
+            raise UnsupportedContentError("JSON nests too deeply to inspect") from exc
+        except (json.JSONDecodeError, ValueError):
+            index = start + 1
+            continue
+        if json_value_contains_scrub(pattern, fragment, limits, 0):
+            return True
+        index = max(end, start + 1)
+
+
+def content_problem(
+    pattern: re.Pattern[str], name: str, text: str, limits: Limits
+) -> tuple[str | None, list[object] | None]:
+    """Return (problem, parsed JSON documents) for one file's text."""
+    documents = parse_json_documents(name, text)
+    if text_matches(pattern, text):
+        return ("Scrub regex still matches file content", documents)
+    if encoded_content_contains_scrub(pattern, text, limits):
+        return ("Scrub regex still matches encoded file content", documents)
+    if documents is not None:
+        if any(json_value_contains_scrub(pattern, doc, limits, 0) for doc in documents):
+            return ("Scrub regex still matches decoded JSON content", documents)
+    elif embedded_json_contains_scrub(pattern, text, limits):
+        return ("Scrub regex still matches an embedded JSON fragment", documents)
+    return (None, documents)
+
+
+def name_problem(pattern: re.Pattern[str], name: str, limits: Limits) -> str | None:
+    if any(unicodedata.category(ch) in ({"Cc"} | REJECTED_CATEGORIES) for ch in name):
+        return "File or directory name contains control or invisible characters"
+    if text_matches(pattern, name):
+        return "Scrub regex matched a file or directory name"
+    if encoded_content_contains_scrub(pattern, name, limits):
+        return "Scrub regex matched an encoded file or directory name"
+    return None
 
 
 def load_map_entries(cli_maps: list[str], map_file: Path | None) -> list[tuple[str, str]]:
@@ -203,106 +486,278 @@ def load_map_entries(cli_maps: list[str], map_file: Path | None) -> list[tuple[s
     return pairs
 
 
-def on_walk_error(err: OSError) -> None:
-    raise SystemExit("Directory traversal failed") from err
+def load_scrub_regex(inline: str | None, regex_file: Path | None) -> re.Pattern[str]:
+    if (inline is None) == (regex_file is None):
+        raise SystemExit("Supply exactly one of --scrub-regex or --scrub-regex-file")
+    if regex_file is not None:
+        try:
+            fd = os.open(regex_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise SystemExit(f"Cannot open --scrub-regex-file: {exc.strerror}") from exc
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise SystemExit("--scrub-regex-file must be a regular file")
+            if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                raise SystemExit(
+                    "--scrub-regex-file must be owned by you and not readable by group or others "
+                    "(chmod 600)"
+                )
+            lines = [ln.strip() for ln in fh.read().splitlines()]
+        patterns = [ln for ln in lines if ln and not ln.startswith("#")]
+        if not patterns:
+            raise SystemExit("--scrub-regex-file contains no pattern")
+        source = "|".join(f"(?:{p})" for p in patterns)
+    else:
+        source = inline or ""
+    if not source:
+        raise SystemExit("Scrub regex must not be empty")
+    try:
+        compiled = re.compile(source, re.IGNORECASE)
+    except re.error as exc:
+        raise SystemExit("Scrub regex is not a valid regular expression") from exc
+    if compiled.search(""):
+        raise SystemExit("Scrub regex matches the empty string and would reject every file")
+    return compiled
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Redact confidential identifiers in a staged directory.")
-    ap.add_argument("--root", type=Path, required=True, help="Staged export directory to redact")
-    ap.add_argument("--scrub-regex", required=True, help="Case-insensitive regex that must not remain")
-    ap.add_argument("--map", action="append", default=[], help="Literal replacement FROM=>TO")
-    ap.add_argument("--map-file", type=Path, default=None, help="File of FROM=>TO lines (avoids shell history)")
-    ap.add_argument("--dry-run", action="store_true", help="Verify replacements in memory without writing")
-    args = ap.parse_args()
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
-    if args.root.is_symlink():
-        raise SystemExit("--root must not be a symlink")
-    root = args.root.resolve()
-    if not root.is_dir():
-        raise SystemExit(f"--root is not a directory: {root}")
-    if root.name.casefold() == ".git":
-        raise SystemExit("Git metadata is not supported; stage with git archive or a fresh export")
 
-    scrub = re.compile(args.scrub_regex, re.IGNORECASE)
-    pairs = load_map_entries(args.map, args.map_file)
+def read_regular_file(dir_fd: int, name: str, limits: Limits) -> tuple[bytes, os.stat_result]:
+    try:
+        fd = os.open(name, FILE_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        raise SystemExit("Symlinks and unreadable entries are not supported in staged exports") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("Only regular files are supported in staged exports")
+        if st.st_size > limits.max_file_bytes:
+            raise SystemExit("Staged file exceeds --max-file-bytes")
+        limits.total_bytes += st.st_size
+        if limits.total_bytes > limits.max_total_bytes:
+            raise SystemExit("Staged export exceeds --max-total-bytes")
+        chunks: list[bytes] = []
+        remaining = st.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) != st.st_size:
+            raise SystemExit("Staged file changed size while it was being read")
+        return data, st
+    finally:
+        os.close(fd)
 
-    staged_writes: list[tuple[Path, bytes]] = []
-    changed_files = 0
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_walk_error):
-        if any(name.casefold() == ".git" for name in (*dirnames, *filenames)):
+def scan_tree(
+    root_fd: int,
+    scrub: re.Pattern[str],
+    pairs: list[tuple[str, str]],
+    limits: Limits,
+) -> list[FileRecord]:
+    records: list[FileRecord] = []
+
+    def visit(dir_fd: int, parts: tuple[str, ...]) -> None:
+        try:
+            with os.scandir(dir_fd) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise SystemExit("Directory traversal failed") from exc
+        if any(entry.name.casefold() == ".git" for entry in entries):
             raise SystemExit("Git metadata is not supported; stage with git archive or a fresh export")
-        for d in dirnames:
-            dpath = Path(dirpath) / d
-            if dpath.is_symlink():
+        for entry in entries:
+            problem = name_problem(scrub, entry.name, limits)
+            if problem:
+                raise SystemExit(problem)
+            if entry.is_symlink():
                 raise SystemExit("Symlinks are not supported in staged exports")
-            if scrub.search(d):
-                raise SystemExit("Scrub regex matched a directory name")
-        for fname in filenames:
-            fpath = Path(dirpath) / fname
-            if fpath.is_symlink():
-                raise SystemExit("Symlinks are not supported in staged exports")
-            if scrub.search(fname):
-                raise SystemExit("Scrub regex matched a filename")
-            orig = fpath.read_bytes()
+            if entry.is_dir(follow_symlinks=False):
+                try:
+                    child_fd = os.open(entry.name, DIR_FLAGS, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise SystemExit("Directory changed during traversal") from exc
+                try:
+                    visit(child_fd, (*parts, entry.name))
+                finally:
+                    os.close(child_fd)
+                continue
+            orig, st = read_regular_file(dir_fd, entry.name, limits)
             try:
                 text, encoding = decode_supported_text(orig)
             except UnsupportedContentError as exc:
-                raise SystemExit(
-                    "Unsupported binary, opaque, or non-UTF text in staged export"
-                ) from exc
+                raise SystemExit(f"Unsupported content in staged export: {exc}") from exc
             try:
-                original_documents = parse_json_documents(fpath, text)
+                original_documents = parse_json_documents(entry.name, text)
             except ValueError as exc:
                 raise SystemExit("Invalid pre-existing JSON/JSONL content in staged export") from exc
 
             updated = text
             for src, dst in pairs:
                 updated = updated.replace(src, dst)
-            if scrub.search(updated):
-                raise SystemExit("Scrub regex still matches file content")
             try:
-                if encoded_content_contains_scrub(scrub, updated):
-                    raise SystemExit("Scrub regex still matches encoded file content")
+                problem, updated_documents = content_problem(scrub, entry.name, updated, limits)
             except OpaqueContentError as exc:
-                raise SystemExit("Unsupported opaque encoded content in staged export") from exc
-
-            try:
-                updated_documents = parse_json_documents(fpath, updated)
+                raise SystemExit(f"Unsupported opaque encoded content in staged export: {exc}") from exc
+            except UnsupportedContentError as exc:
+                raise SystemExit(f"Content cannot be inspected: {exc}") from exc
             except ValueError as exc:
                 raise SystemExit(
                     "Redaction broke JSON/JSONL syntax or left invalid JSON content"
                 ) from exc
+            if problem:
+                raise SystemExit(problem)
             if original_documents is not None and updated_documents is None:
                 raise SystemExit("Redaction changed JSON/JSONL content into plain text")
-            if updated_documents is not None and any(
-                json_contains_scrub(scrub, document) for document in updated_documents
-            ):
-                raise SystemExit("Scrub regex still matches decoded JSON content")
 
             updated_bytes = encode_supported_text(updated, encoding)
-            if updated_bytes != orig:
-                changed_files += 1
-                staged_writes.append((fpath, updated_bytes))
+            records.append(
+                FileRecord(
+                    parts=(*parts, entry.name),
+                    identity=(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns),
+                    mode=stat.S_IMODE(st.st_mode),
+                    atime_ns=st.st_atime_ns,
+                    mtime_ns=st.st_mtime_ns,
+                    new_bytes=updated_bytes if updated_bytes != orig else None,
+                )
+            )
 
-    if not args.dry_run:
-        for fpath, data in staged_writes:
-            st = fpath.stat()
-            fd, tmp_name = tempfile.mkstemp(dir=fpath.parent)
+    visit(root_fd, ())
+    return records
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def replace_file(root_fd: int, record: FileRecord) -> None:
+    """Rewrite one file through no-follow directory handles, checking its identity first."""
+    assert record.new_bytes is not None
+    dir_fd = os.dup(root_fd)
+    tmp_name: str | None = None
+    try:
+        for part in record.parts[:-1]:
             try:
-                os.write(fd, data)
-                os.fchmod(fd, st.st_mode & 0o7777)
-                os.close(fd)
-                os.utime(tmp_name, ns=(st.st_atime_ns, st.st_mtime_ns))
-                os.replace(tmp_name, fpath)
-            except Exception:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-                raise
+                next_fd = os.open(part, DIR_FLAGS, dir_fd=dir_fd)
+            except OSError as exc:
+                raise SystemExit("Staged tree changed during redaction; nothing more was written") from exc
+            os.close(dir_fd)
+            dir_fd = next_fd
+        name = record.parts[-1]
+        try:
+            check_fd = os.open(name, FILE_FLAGS, dir_fd=dir_fd)
+        except OSError as exc:
+            raise SystemExit("Staged tree changed during redaction; nothing more was written") from exc
+        try:
+            st = os.fstat(check_fd)
+        finally:
+            os.close(check_fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != record.identity:
+            raise SystemExit("Staged file changed during redaction; nothing more was written")
+
+        tmp_name = f".redact-{secrets.token_hex(8)}.tmp"
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            write_all(fd, record.new_bytes)
+            os.fchmod(fd, record.mode & 0o777)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.utime(tmp_name, ns=(record.atime_ns, record.mtime_ns), dir_fd=dir_fd, follow_symlinks=False)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Redact confidential identifiers in a staged directory.")
+    ap.add_argument("--root", type=Path, required=True, help="Staged export directory to redact")
+    ap.add_argument(
+        "--scrub-regex",
+        default=None,
+        help="Case-insensitive regex that must not remain (visible in the process list and shell "
+        "history; prefer --scrub-regex-file for confidential identifiers)",
+    )
+    ap.add_argument(
+        "--scrub-regex-file",
+        type=Path,
+        default=None,
+        help="Owner-only (chmod 600) file with one regex per line; lines are OR-ed together",
+    )
+    ap.add_argument("--map", action="append", default=[], help="Literal replacement FROM=>TO")
+    ap.add_argument("--map-file", type=Path, default=None, help="File of FROM=>TO lines (avoids shell history)")
+    ap.add_argument("--dry-run", action="store_true", help="Verify replacements in memory without writing")
+    ap.add_argument("--max-file-bytes", type=int, default=DEFAULT_MAX_FILE_BYTES, help="Reject larger files")
+    ap.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES, help="Reject larger exports")
+    ap.add_argument(
+        "--allow-undecodable-base64",
+        action="store_true",
+        help="Accept base64 that decodes to non-text data without inspecting it (weakens the gate)",
+    )
+    args = ap.parse_args()
+    if args.max_file_bytes <= 0 or args.max_total_bytes <= 0:
+        raise SystemExit("--max-file-bytes and --max-total-bytes must be positive")
+
+    scrub = load_scrub_regex(args.scrub_regex, args.scrub_regex_file)
+    pairs = load_map_entries(args.map, args.map_file)
+
+    if Path(os.path.abspath(args.root)).name.casefold() == ".git":
+        raise SystemExit("Git metadata is not supported; stage with git archive or a fresh export")
+    try:
+        root_fd = os.open(args.root, DIR_FLAGS)
+    except OSError as exc:
+        raise SystemExit(f"--root must be a real directory, not a symlink: {exc.strerror}") from exc
+
+    try:
+        def new_limits() -> Limits:
+            return Limits(args.max_file_bytes, args.max_total_bytes, args.allow_undecodable_base64)
+
+        records = scan_tree(root_fd, scrub, pairs, new_limits())
+        changed = [r for r in records if r.new_bytes is not None]
+
+        if not args.dry_run:
+            for record in changed:
+                replace_file(root_fd, record)
+            # Scan again: the tree must hold the same files, be clean without any
+            # replacement, and no unchanged file may have been swapped meanwhile.
+            after = scan_tree(root_fd, scrub, [], new_limits())
+            if any(r.new_bytes is not None for r in after):
+                raise SystemExit("Post-write verification failed: content still needs redaction")
+            before_unchanged = {r.parts: r.identity for r in records if r.new_bytes is None}
+            after_ids = {r.parts: r.identity for r in after}
+            if set(after_ids) != {r.parts for r in records}:
+                raise SystemExit("Post-write verification failed: files were added or removed during redaction")
+            if any(after_ids[parts] != ident for parts, ident in before_unchanged.items()):
+                raise SystemExit("Post-write verification failed: a file changed during redaction")
+            sizes = {r.parts: len(r.new_bytes) for r in changed if r.new_bytes is not None}
+            if any(after_ids[parts][2] != size for parts, size in sizes.items()):
+                raise SystemExit("Post-write verification failed: a rewritten file changed during redaction")
+    finally:
+        os.close(root_fd)
 
     mode = "DRY-RUN" if args.dry_run else "APPLIED"
-    print(f"{mode}: verified clean ({changed_files} file(s) updated).")
+    print(f"{mode}: verified clean ({len(changed)} file(s) updated).")
     return 0
 
 

@@ -22,9 +22,9 @@ Classify the request before creating any control-plane files:
 - **Ceremony Level 2 — Multi-Stream Feature (`4-14` tasks, 2-3 parallel streams)**:
   Use `templates/PLAN.template.md`, `templates/HANDOFF.template.md`, and
   `templates/pm-schema.sql` (`scripts/pm_ctl.py`), collapsing the 7 tiers into
-  3-4 roles if fewer models are available (set `require_distinct_family = 0` in
-  `governance_state` only as an explicit single-family fallback, while still
-  enforcing `reviewer_model != assigned_model`).
+  3-4 roles if fewer models are available (run `pm_ctl.py governance-set
+  --require-distinct-family 0` only as an explicit single-family fallback; a
+  reviewer must still be a different model from every author of the task).
 - **Ceremony Level 3 — Long-Horizon / Security-Critical System (`15+` tasks, multiple milestones & trust boundaries)**:
   Execute Phases 1 through 7 in full using all templates under `templates/`.
 
@@ -137,7 +137,9 @@ Copy and populate `templates/PLAN.template.md` -> `PLAN.md`,
 `templates/ADR-000.template.md` -> `pm/ledger/decisions/ADR-000.md`,
 `templates/HANDOFF.template.md` -> `HANDOFF.md`,
 `templates/roles/ROLES.template.md`, and initialize `pm/state/pm.sqlite` via
-`scripts/pm_ctl.py --db pm/state/pm.sqlite init --schema templates/pm-schema.sql`:
+`scripts/pm_ctl.py --db pm/state/pm.sqlite init`. The ledger and its audit log
+must stay untracked (`pm/state/` in `.gitignore`), owner-only, and in a
+directory no other user can write; `pm_ctl.py` refuses anything else:
 
 1. **Single-Commit M0 Skeleton Pinning**: Before parallel worktrees fan out,
    land one commit creating all module skeletons, workspace manifest entries,
@@ -146,18 +148,31 @@ Copy and populate `templates/PLAN.template.md` -> `PLAN.md`,
 2. **Serialized Rebase & Merge Protocol (`scripts/pm_ctl.py`)**:
    - Claim ready tasks atomically (`pm_ctl.py claim`, default 4h TTL, renewable
      via `pm_ctl.py renew`), issuing a monotonic `lease_generation`.
-   - Rebase candidate worktree commits onto the current target branch HEAD,
-     run `verification_cmd` (`pm_ctl.py verify --require-git`; allowed from
-     `REVIEWING` too if a rebase produced a new `commit_sha`), record a passing
-     distinct-family `CROSS_FAMILY_DIFF` review bound to that exact
-     `(lease_generation, round, attempt, commit_sha)`, and fast-forward merge
-     (`pm_ctl.py merge`). Because rebasing changes `commit_sha`, rebased
-     candidates always require re-verification and fresh review approval.
-   - Record failed verification/review attempts via `pm_ctl.py fail`; at 3
-     strikes the schema automatically locks the task in `ESCALATED` until an
-     architect runs `pm_ctl.py resolve-escalation`.
-   - If a `DRIFT_SCOPE_AUDIT` returns `CHANGES_REQUIRED`, link remediation tasks
-     via `remediates_review_id` so fixes can merge and unblock a clean re-audit.
+   - Rebase candidate worktree commits onto the current target branch HEAD and
+     pass the candidate's full commit ID (never a branch name) to
+     `pm_ctl.py verify --require-git --git-repo <REPO>`, which runs
+     `verification_cmd` in a fresh export of exactly that commit (allowed from
+     `REVIEWING` too if a rebase produced a new `commit_sha`). Record a passing
+     `CROSS_FAMILY_DIFF` review from a model and family that never authored the
+     task, bound to that exact `(lease_generation, round, attempt, commit_sha)`,
+     and fast-forward merge (`pm_ctl.py merge --git-repo <REPO> --ff-branch
+     <BRANCH>`). Because rebasing changes `commit_sha`, rebased candidates
+     always require re-verification and fresh review approval. Integrate in a
+     repository that only the orchestrator can write.
+   - Any `CHANGES_REQUIRED` review of the current attempt blocks the merge, even
+     if another review passes. Record the failure via `pm_ctl.py fail`, which
+     starts a new attempt; at 3 strikes the schema locks the task in `ESCALATED`
+     until an architect runs `pm_ctl.py resolve-escalation` (re-queue, with
+     `--new-model` and `--new-family` together to reassign, or `--cancel` to
+     abandon it on the record).
+   - If verification runs elsewhere, a human must first enable it with
+     `pm_ctl.py governance-set --allow-record-only-verify 1`; each
+     `verify --record-only` then needs `--evidence` naming the external result.
+   - A `DRIFT_SCOPE_AUDIT` must cover the latest merge and come from a model and
+     family that authored none of the audited merges. If it returns
+     `CHANGES_REQUIRED`, ordinary implementation merges stop: link at most
+     three remediation tasks via `remediates_review_id`, merge them, and record
+     a passing audit of the new tip to clear the veto.
 3. **Confidential Identifiers & External-Action Gates**:
    - Disable push URLs on upstream sub-checkouts (`git remote set-url --push origin DISABLED`).
    - Keep confidential or non-public model/environment identifiers strictly out
@@ -196,7 +211,11 @@ quality-floor breach, or an unresolved `ESCALATED` blocker):
 
 1. Pause autonomous dispatch and update `HANDOFF.md` + `v_model_efficacy` metrics
    (credits spent vs. ceiling, first-pass merge yield, open/closed items).
-2. Present a concise checkpoint packet so the human records a `checkpoints`
-   decision (`CONTINUE`, `RESCOPE`, `PAUSE`, or `KILL`). Note that
-   `templates/pm-schema.sql` blocks activating `M(k+1)` until `M(k)` is
-   `COMPLETED` (all opens closed/deferred) with a `CONTINUE` checkpoint.
+2. Mark `M(k)` `COMPLETED` (all opens closed/deferred, all tasks merged or
+   cancelled), then present a concise checkpoint packet so the human records a
+   `checkpoints` decision (`CONTINUE`, `RESCOPE`, `PAUSE`, or `KILL`) with
+   `pm_ctl.py checkpoint`. Only a decision recorded after completion (kind
+   `MILESTONE_EXIT`) with `CONTINUE` lets `templates/pm-schema.sql` activate
+   `M(k+1)`; a plan approval or a mid-milestone `CONTINUE` never does. A
+   `COMPLETED` milestone is closed: it accepts no new tasks or opens and cannot
+   be reactivated.

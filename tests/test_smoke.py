@@ -6,9 +6,13 @@ from __future__ import annotations
 
 import base64
 import gzip
+import importlib.util
 import json
 import os
+import re
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -132,12 +136,36 @@ class TelemetryCalibratorTests(unittest.TestCase):
             self.assertEqual(rep_inc["plan_projection"]["known_total_base_credits"], 200.0)
 
 
+    def test_inconsistent_pricing_and_fractional_allocations_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            usage = Path(td) / "u.jsonl"
+            priced = json.dumps({"model": "m", "run_id": "r1", "calls": 10, "credits": 10.0})
+            # Credits attributed to zero priced calls would inflate the model's average a hundredfold.
+            usage.write_text(priced + "\n" + json.dumps({"model": "m", "calls": 10, "credits": 990.0, "priced_calls": 0}) + "\n", encoding="utf-8")
+            res = subprocess.run([sys.executable, str(CALIBRATOR), "--jsonl", str(usage), "--json"], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("priced_calls = 0", res.stderr)
+
+            usage.write_text(priced + "\n", encoding="utf-8")
+            spec = Path(td) / "spec.json"
+            for runs, accepted in ((2.9, False), ("3", False), (True, False), (-1, False), (3.0, True)):
+                spec.write_text(json.dumps({"tier_models": {"T": "m"}, "milestones": [{"id": "M0", "tier_allocations": {"T": {"runs": runs}}}]}), encoding="utf-8")
+                res = subprocess.run([sys.executable, str(CALIBRATOR), "--jsonl", str(usage), "--plan-spec", str(spec), "--json"], capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode == 0, accepted, f"runs={runs!r}: {res.stderr[-200:]}")
+            self.assertEqual(json.loads(res.stdout)["plan_projection"]["total_base_credits"], 30.0)
+
+
+def oid(n: int) -> str:
+    """A syntactically valid full commit ID for ledger-only tests."""
+    return f"{n:040x}"
+
+
 class PmControllerLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory()
-        self.db = Path(self.td.name) / "pm.sqlite"
-        self.audit = Path(self.td.name) / "audit.jsonl"
-        self._ctl("init", "--schema", str(SCHEMA_SQL))
+        self.db = Path(self.td.name) / "state" / "pm.sqlite"
+        self.audit = Path(self.td.name) / "state" / "audit.jsonl"
+        self._ctl("init")
         self._ctl("add-milestone", "--id", "M0", "--seq", "0", "--title", "Boot", "--status", "ACTIVE", "--min-credits", "100", "--max-credits", "200", "--ceiling", "500", "--summary", "s")
         self._ctl("add-milestone", "--id", "M1", "--seq", "1", "--title", "DescopeMe", "--status", "PLANNED", "--min-credits", "100", "--max-credits", "200", "--summary", "s")
         self._ctl("add-milestone", "--id", "M2", "--seq", "2", "--title", "MVP", "--status", "PLANNED", "--min-credits", "200", "--max-credits", "400", "--summary", "s")
@@ -146,156 +174,457 @@ class PmControllerLifecycleTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.td.cleanup()
 
-    def _ctl(self, *args: str) -> subprocess.CompletedProcess[str]:
-        res = subprocess.run(
+    def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             [sys.executable, str(PM_CTL), "--db", str(self.db), "--audit-log", str(self.audit), *args],
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
+
+    def _ctl(self, *args: str) -> subprocess.CompletedProcess[str]:
+        res = self._run(*args)
         if res.returncode != 0:
             raise AssertionError(f"pm_ctl {args} failed ({res.returncode}): {res.stderr or res.stdout}")
         return res
 
-    def _ctl_expect_fail(self, *args: str) -> str:
-        res = subprocess.run(
-            [sys.executable, str(PM_CTL), "--db", str(self.db), "--audit-log", str(self.audit), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    def _ctl_expect_fail(self, *args: str, reason: str | None = None) -> str:
+        res = self._run(*args)
         self.assertNotEqual(res.returncode, 0, f"Expected failure for {args}, but succeeded")
-        return f"{res.stdout}\n{res.stderr}"
+        out = f"{res.stdout}\n{res.stderr}"
+        if reason is not None:
+            self.assertIn(reason, out)
+        return out
 
-    def test_pass_then_rejection_then_fail_blocks_merge_and_executes_verify_cmd(self) -> None:
-        self._ctl("add-task", "--id", "T_BAD_CMD", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "bad", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "false")
-        gen_bad = json.loads(self._ctl("claim", "--task-id", "T_BAD_CMD", "--owner", "w1").stdout)["lease_generation"]
-        self._ctl_expect_fail("verify", "--task-id", "T_BAD_CMD", "--owner", "w1", "--generation", str(gen_bad), "--sha", "s0")
+    def _sql(self, query: str, params: tuple = ()) -> list[tuple]:
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute(query, params).fetchall()
+        finally:
+            conn.close()
+
+    def _task(self, tid: str, *extra: str, model: str = "mA", family: str = "fA", cmd: str = "true", milestone: str = "M0") -> None:
+        self._ctl("add-task", "--id", tid, "--milestone-id", milestone, "--workstream-id", "WS1", "--title", tid, "--tier", "TIER_BOUNDED_IMPL", "--model", model, "--family", family, "--verification-cmd", cmd, *extra)
+
+    def _claim(self, tid: str) -> str:
+        return str(json.loads(self._ctl("claim", "--task-id", tid, "--owner", "w1").stdout)["lease_generation"])
+
+    def _verify_args(self, tid: str, gen: str, sha: str) -> tuple[str, ...]:
+        return ("verify", "--task-id", tid, "--owner", "w1", "--generation", gen, "--sha", sha)
+
+    def _review_args(self, key: str, tid: str, gen: str, sha: str, verdict: str = "PASS", model: str = "mB", family: str = "fB", rnd: int = 0, attempt: int = 0) -> tuple[str, ...]:
+        return ("record-review", "--review-key", key, "--type", "CROSS_FAMILY_DIFF", "--task-id", tid, "--generation", gen, "--round", str(rnd), "--attempt", str(attempt), "--sha", sha, "--tier", "TIER_CORE_SYSTEMS", "--model", model, "--family", family, "--verdict", verdict, "--report", "pm/r.md")
+
+    def _merge_args(self, tid: str, gen: str, sha: str) -> tuple[str, ...]:
+        return ("merge", "--task-id", tid, "--owner", "w1", "--generation", gen, "--sha", sha)
+
+    def _drift_args(self, key: str, sha: str, seq: int, verdict: str, model: str = "aud", family: str = "fC") -> tuple[str, ...]:
+        extra = ("--p1", "1") if verdict == "CHANGES_REQUIRED" else ()
+        return ("record-review", "--review-key", key, "--milestone-id", "M0", "--type", "DRIFT_SCOPE_AUDIT", "--sha", sha, "--covered-seq", str(seq), "--tier", "TIER_DRIFT_AUDIT", "--model", model, "--family", family, "--verdict", verdict, "--report", "pm/a.md", *extra)
+
+    def _land(self, tid: str, sha: str, *task_extra: str) -> None:
+        self._task(tid, *task_extra)
+        gen = self._claim(tid)
+        self._ctl(*self._verify_args(tid, gen, sha))
+        self._ctl(*self._review_args(f"rk-{tid}", tid, gen, sha))
+        self._ctl(*self._merge_args(tid, gen, sha))
+
+    def test_review_veto_blocks_merge_in_either_order_and_verify_cmd_runs(self) -> None:
+        self._task("T_BAD_CMD", cmd="false")
+        gen_bad = self._claim("T_BAD_CMD")
+        self._ctl_expect_fail(*self._verify_args("T_BAD_CMD", gen_bad, oid(0)), reason="verification_cmd failed")
         self._ctl("cancel", "--task-id", "T_BAD_CMD", "--reason", "test done")
         # Cancelled is terminal: cannot fail or re-queue.
-        self._ctl_expect_fail("fail", "--task-id", "T_BAD_CMD", "--owner", "w1", "--generation", str(gen_bad), "--stage", "VERIFY", "--reason", "late")
+        self._ctl_expect_fail("fail", "--task-id", "T_BAD_CMD", "--owner", "w1", "--generation", gen_bad, "--stage", "VERIFY", "--reason", "late")
 
-        # Pass -> later CHANGES_REQUIRED on same SHA -> merge MUST fail!
-        self._ctl("add-task", "--id", "T1", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "t1", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "true")
-        gen1 = json.loads(self._ctl("claim", "--task-id", "T1", "--owner", "w1").stdout)["lease_generation"]
-        self._ctl("renew", "--task-id", "T1", "--owner", "w1", "--generation", str(gen1), "--ttl", "7200")
-        self._ctl("verify", "--task-id", "T1", "--owner", "w1", "--generation", str(gen1), "--sha", "sha_pre_rebase")
-        # Rebase changes SHA while in REVIEWING -> verify from REVIEWING succeeds without burning a strike!
-        self._ctl("verify", "--task-id", "T1", "--owner", "w1", "--generation", str(gen1), "--sha", "sha_a")
-        # Self-family review MUST be rejected!
-        self._ctl_expect_fail("record-review", "--review-key", "rk-self", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen1), "--round", "0", "--attempt", "0", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mA2", "--family", "fA", "--verdict", "PASS", "--report", "pm/r0.md")
-        self._ctl("record-review", "--review-key", "rk-1", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen1), "--round", "0", "--attempt", "0", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--report", "pm/r1.md")
-        self._ctl("record-review", "--review-key", "rk-2", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen1), "--round", "0", "--attempt", "0", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mC", "--family", "fC", "--verdict", "CHANGES_REQUIRED", "--p1", "1", "--report", "pm/r2.md")
-        self._ctl_expect_fail("merge", "--task-id", "T1", "--owner", "w1", "--generation", str(gen1), "--sha", "sha_a")
+        self._task("T1")
+        gen1 = self._claim("T1")
+        self._ctl("renew", "--task-id", "T1", "--owner", "w1", "--generation", gen1, "--ttl", "7200")
+        self._ctl(*self._verify_args("T1", gen1, oid(1)))
+        # A rebase changes the commit while REVIEWING: re-verify succeeds without burning a strike.
+        self._ctl(*self._verify_args("T1", gen1, oid(2)))
+        # Self-family review is rejected, and so is the author's label in another case or with padding.
+        self._ctl_expect_fail(*self._review_args("rk-self", "T1", gen1, oid(2), model="mA2", family="fA"), reason="SELF_FAMILY_REVIEW_FORBIDDEN")
+        self._ctl_expect_fail(*self._review_args("rk-case", "T1", gen1, oid(2), model="MA", family=" FZ "), reason="SELF_FAMILY_REVIEW_FORBIDDEN")
+        # PASS followed by CHANGES_REQUIRED on the same attempt blocks the merge.
+        self._ctl(*self._review_args("rk-1", "T1", gen1, oid(2)))
+        self._ctl(*self._review_args("rk-2", "T1", gen1, oid(2), verdict="CHANGES_REQUIRED", model="mC", family="fC"), "--p1", "1")
+        self._ctl_expect_fail(*self._merge_args("T1", gen1, oid(2)), reason="REVIEW_VETO_OUTSTANDING")
 
-        # Record failure -> clears verified_sha, increments attempts; re-claim, verify, approve, merge idempotently!
-        self._ctl("fail", "--task-id", "T1", "--owner", "w1", "--generation", str(gen1), "--stage", "REVIEW", "--reason", "r2", "--credits", "5.0")
-        gen2 = json.loads(self._ctl("claim", "--task-id", "T1", "--owner", "w1").stdout)["lease_generation"]
-        self._ctl("verify", "--task-id", "T1", "--owner", "w1", "--generation", str(gen2), "--sha", "sha_a")
-        # Replaying delayed attempt-0 review onto generation 2 / attempt 1 MUST be rejected!
-        self._ctl_expect_fail("record-review", "--review-key", "rk-stale", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen1), "--round", "0", "--attempt", "0", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--report", "pm/r1.md")
-        self._ctl_expect_fail("merge", "--task-id", "T1", "--owner", "w1", "--generation", str(gen2), "--sha", "sha_a")
-        self._ctl("record-review", "--review-key", "rk-3", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen2), "--round", "0", "--attempt", "1", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--credits", "3.0", "--report", "pm/r3.md")
-        # Idempotent replay of rk-3 must NOT double-charge, while conflicting reuse of rk-3 MUST fail!
-        self._ctl("record-review", "--review-key", "rk-3", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen2), "--round", "0", "--attempt", "1", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--credits", "3.0", "--report", "pm/r3.md")
-        self._ctl_expect_fail("record-review", "--review-key", "rk-3", "--type", "CROSS_FAMILY_DIFF", "--task-id", "T1", "--generation", str(gen2), "--round", "0", "--attempt", "1", "--sha", "sha_a", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "CHANGES_REQUIRED", "--p1", "1", "--report", "pm/r3.md")
-        self._ctl("merge", "--task-id", "T1", "--owner", "w1", "--generation", str(gen2), "--sha", "sha_a", "--credits", "7.0")
-        self._ctl("merge", "--task-id", "T1", "--owner", "w1", "--generation", str(gen2), "--sha", "sha_a", "--credits", "7.0")
-        conn = sqlite3.connect(self.db)
-        cr = conn.execute("SELECT credits_used FROM tasks WHERE id = 'T1'").fetchone()[0]
-        conn.close()
-        self.assertEqual(cr, 15.0)
+        self._ctl("fail", "--task-id", "T1", "--owner", "w1", "--generation", gen1, "--stage", "REVIEW", "--reason", "r2", "--credits", "5.0")
+        gen2 = self._claim("T1")
+        self._ctl(*self._verify_args("T1", gen2, oid(2)))
+        # A delayed attempt-0 review cannot be replayed onto the new attempt.
+        self._ctl_expect_fail(*self._review_args("rk-stale", "T1", gen1, oid(2)), reason="STALE_TASK_REVIEW")
+        self._ctl_expect_fail(*self._merge_args("T1", gen2, oid(2)), reason="MISSING_OR_SUPERSEDED_REVIEW")
+        # Reverse order: a rejection followed by a later PASS must still block the merge.
+        self._ctl(*self._review_args("rk-3", "T1", gen2, oid(2), verdict="CHANGES_REQUIRED", model="mC", family="fC", attempt=1), "--p0", "1")
+        self._ctl(*self._review_args("rk-4", "T1", gen2, oid(2), attempt=1))
+        self._ctl_expect_fail(*self._merge_args("T1", gen2, oid(2)), reason="REVIEW_VETO_OUTSTANDING")
 
-    def test_three_strike_escalation_recovery_and_second_round_failure(self) -> None:
-        self._ctl("add-task", "--id", "TE", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "te", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "true")
+        self._ctl("fail", "--task-id", "T1", "--owner", "w1", "--generation", gen2, "--stage", "REVIEW", "--reason", "r3")
+        gen3 = self._claim("T1")
+        self._ctl(*self._verify_args("T1", gen3, oid(3)))
+        rk5 = self._review_args("rk-5", "T1", gen3, oid(3), attempt=2)
+        self._ctl(*rk5, "--credits", "3.0")
+        # Idempotent replay must not double-charge; conflicting reuse of the key must fail.
+        self.assertTrue(json.loads(self._ctl(*rk5, "--credits", "3.0").stdout)["idempotent_replay"])
+        self._ctl_expect_fail(*self._review_args("rk-5", "T1", gen3, oid(3), verdict="CHANGES_REQUIRED", attempt=2), "--p1", "1", reason="Conflicting review_key")
+        self._ctl(*self._merge_args("T1", gen3, oid(3)), "--credits", "7.0")
+        self.assertTrue(json.loads(self._ctl(*self._merge_args("T1", gen3, oid(3)), "--credits", "7.0").stdout)["idempotent_replay"])
+        self.assertEqual(self._sql("SELECT credits_used, verification_mode FROM tasks WHERE id = 'T1'"), [(15.0, "EXECUTED_UNBOUND")])
+
+    def test_escalation_needs_recorded_resolution_and_keeps_author_history(self) -> None:
+        self._task("TE")
         for _ in range(3):
-            g = json.loads(self._ctl("claim", "--task-id", "TE", "--owner", "w1").stdout)["lease_generation"]
-            self._ctl("fail", "--task-id", "TE", "--owner", "w1", "--generation", str(g), "--stage", "IMPLEMENT", "--reason", "err", "--credits", "10.0")
-        # Now ESCALATED; cannot claim until resolved.
+            gen = self._claim("TE")
+            self._ctl("fail", "--task-id", "TE", "--owner", "w1", "--generation", gen, "--stage", "IMPLEMENT", "--reason", "err", "--credits", "10.0")
         self._ctl_expect_fail("claim", "--task-id", "TE", "--owner", "w1")
-        self._ctl("resolve-escalation", "--task-id", "TE", "--resolved-by", "arch", "--resolution", "split", "--new-model", "mA2")
-        # Can now claim AND fail again in escalation_round=1 without CHECK/UNIQUE crash!
-        g4 = json.loads(self._ctl("claim", "--task-id", "TE", "--owner", "w1").stdout)["lease_generation"]
-        out = json.loads(
-            self._ctl("fail", "--task-id", "TE", "--owner", "w1", "--generation", str(g4), "--stage", "VERIFY", "--reason", "err2").stdout
-        )
-        self.assertEqual(out["attempt"], 1)
-        self.assertEqual(out["status"], "QUEUED")
+        # An escalated task cannot be quietly cancelled, and a model-only reassignment is refused.
+        self._ctl_expect_fail("cancel", "--task-id", "TE", "--reason", "skip", reason="resolve-escalation --cancel")
+        self._ctl_expect_fail("resolve-escalation", "--task-id", "TE", "--resolved-by", "arch", "--resolution", "x", "--new-model", "mB", reason="must be given together")
+        self._ctl("resolve-escalation", "--task-id", "TE", "--resolved-by", "arch", "--resolution", "reassign", "--new-model", "mB", "--new-family", "fB")
+        gen4 = self._claim("TE")
+        self._ctl(*self._verify_args("TE", gen4, oid(7)))
+        # The original author stays barred from reviewing after reassignment, by model and by family.
+        self._ctl_expect_fail(*self._review_args("rk-old-model", "TE", gen4, oid(7), model="mA", family="fZ", rnd=1), reason="SELF_FAMILY_REVIEW_FORBIDDEN")
+        self._ctl_expect_fail(*self._review_args("rk-old-family", "TE", gen4, oid(7), model="mZ", family="fA", rnd=1), reason="SELF_FAMILY_REVIEW_FORBIDDEN")
+        out = json.loads(self._ctl("fail", "--task-id", "TE", "--owner", "w1", "--generation", gen4, "--stage", "VERIFY", "--reason", "err2").stdout)
+        self.assertEqual((out["attempt"], out["status"]), (1, "QUEUED"))
 
-    def test_drift_sha_binding_remediation_and_kill_halts_inflight_merge(self) -> None:
-        for i in range(4):
-            self._ctl("add-task", "--id", f"D{i}", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "d", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "true")
-        # Cycle check via add-dep!
-        self._ctl("add-dep", "--task-id", "D3", "--depends-on", "D0")
-        self._ctl_expect_fail("add-dep", "--task-id", "D0", "--depends-on", "D3")
-        for i in range(3):
-            g = json.loads(self._ctl("claim", "--task-id", f"D{i}", "--owner", "w1").stdout)["lease_generation"]
-            self._ctl("verify", "--task-id", f"D{i}", "--owner", "w1", "--generation", str(g), "--sha", f"s{i}")
-            self._ctl("record-review", "--review-key", f"rk-d{i}", "--type", "CROSS_FAMILY_DIFF", "--task-id", f"D{i}", "--generation", str(g), "--round", "0", "--attempt", "0", "--sha", f"s{i}", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--report", "pm/r.md")
-            self._ctl("merge", "--task-id", f"D{i}", "--owner", "w1", "--generation", str(g), "--sha", f"s{i}")
+        for _ in range(2):
+            gen = self._claim("TE")
+            self._ctl("fail", "--task-id", "TE", "--owner", "w1", "--generation", gen, "--stage", "IMPLEMENT", "--reason", "err")
+        out = json.loads(self._ctl("resolve-escalation", "--task-id", "TE", "--resolved-by", "arch", "--resolution", "descoped", "--cancel").stdout)
+        self.assertEqual(out["status"], "CANCELLED")
+        # Cancellation does not erase the escalation, and replacement work declares its lineage.
+        self._task("TE2", "--replaces-task-id", "TE")
+        self._ctl_expect_fail("add-task", "--id", "TE3", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "t", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--replaces-task-id", "TE2", "--verification-cmd", "true", reason="INVALID_REPLACEMENT")
+        self.assertEqual(self._sql("SELECT SUM(escalated_tasks), SUM(replacement_tasks) FROM v_model_efficacy"), [(1, 1)])
 
-        # Lying drift audit claiming covered_seq=3 with sha from merge 1 ('s0') MUST fail!
-        self._ctl_expect_fail("record-review", "--review-key", "rk-lie", "--milestone-id", "M0", "--type", "DRIFT_SCOPE_AUDIT", "--sha", "s0", "--covered-seq", "3", "--tier", "TIER_DRIFT_AUDIT", "--model", "aud", "--family", "fC", "--verdict", "PASS", "--report", "pm/a.md")
-        # Failed drift audit at seq=3 ('s2') allows a remediation task to merge without deadlock!
-        f_rev = json.loads(self._ctl("record-review", "--review-key", "rk-dfail", "--milestone-id", "M0", "--type", "DRIFT_SCOPE_AUDIT", "--sha", "s2", "--covered-seq", "3", "--tier", "TIER_DRIFT_AUDIT", "--model", "aud", "--family", "fC", "--verdict", "CHANGES_REQUIRED", "--p1", "1", "--credits", "20.0", "--report", "pm/af.md").stdout)["review_id"]
-        self._ctl("add-task", "--id", "D_FIX", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "fix", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", str(f_rev), "--verification-cmd", "true")
-        gf = json.loads(self._ctl("claim", "--task-id", "D_FIX", "--owner", "w1").stdout)["lease_generation"]
-        self._ctl("verify", "--task-id", "D_FIX", "--owner", "w1", "--generation", str(gf), "--sha", "sfix")
-        self._ctl("record-review", "--review-key", "rk-dfix", "--type", "CROSS_FAMILY_DIFF", "--task-id", "D_FIX", "--generation", str(gf), "--round", "0", "--attempt", "0", "--sha", "sfix", "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--report", "pm/r.md")
-        self._ctl("merge", "--task-id", "D_FIX", "--owner", "w1", "--generation", str(gf), "--sha", "sfix")
+    def test_drift_audit_is_a_veto_with_independent_auditor_and_bounded_remediation(self) -> None:
+        for i in range(2):
+            self._task(f"D{i}")
+        self._ctl("add-dep", "--task-id", "D1", "--depends-on", "D0")
+        self._ctl_expect_fail("add-dep", "--task-id", "D0", "--depends-on", "D1", reason="DEPENDENCY_CYCLE")
+        gen0 = self._claim("D0")
+        self._ctl(*self._verify_args("D0", gen0, oid(10)))
+        self._ctl(*self._review_args("rk-D0", "D0", gen0, oid(10)))
+        self._ctl(*self._merge_args("D0", gen0, oid(10)))
 
-        # Clean drift audit at seq=4 ('sfix') advances watermark and rejects stale remediation refs!
-        self._ctl("record-review", "--review-key", "rk-dpass", "--milestone-id", "M0", "--type", "DRIFT_SCOPE_AUDIT", "--sha", "sfix", "--covered-seq", "4", "--tier", "TIER_DRIFT_AUDIT", "--model", "aud", "--family", "fC", "--verdict", "PASS", "--report", "pm/ap.md")
-        self._ctl_expect_fail("add-task", "--id", "D_STALE_REM", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "bad", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", str(f_rev), "--verification-cmd", "true")
+        # The auditor must be independent of the audited authors and must name the latest merge.
+        self._ctl_expect_fail(*self._drift_args("rk-self-model", oid(10), 1, "PASS", model="mA"), reason="SELF_DRIFT_AUDIT_FORBIDDEN")
+        self._ctl_expect_fail(*self._drift_args("rk-self-family", oid(10), 1, "PASS", family="fA"), reason="SELF_DRIFT_AUDIT_FORBIDDEN")
+        self._ctl_expect_fail(*self._drift_args("rk-lie", oid(99), 1, "PASS"), reason="INVALID_DRIFT_AUDIT_TARGET")
+        failed = str(json.loads(self._ctl(*self._drift_args("rk-dfail", oid(10), 1, "CHANGES_REQUIRED"), "--credits", "20.0").stdout)["review_id"])
 
-        # Claim D3, then KILL M0 -> in-flight verify/merge MUST be blocked immediately!
-        g3 = json.loads(self._ctl("claim", "--task-id", "D3", "--owner", "w1").stdout)["lease_generation"]
+        # A failed audit blocks ordinary merges at once, and a second-opinion PASS on the same tip cannot clear it.
+        gen1 = self._claim("D1")
+        self._ctl(*self._verify_args("D1", gen1, oid(11)))
+        self._ctl(*self._review_args("rk-D1", "D1", gen1, oid(11)))
+        self._ctl_expect_fail(*self._merge_args("D1", gen1, oid(11)), reason="DRIFT_VETO_OUTSTANDING")
+        self._ctl_expect_fail(*self._drift_args("rk-second-opinion", oid(10), 1, "PASS"), reason="DRIFT_VETO_UNRESOLVED")
+
+        # Remediation is bounded per audit and stays in the audited milestone.
+        self._ctl_expect_fail("add-task", "--id", "R_OTHER", "--milestone-id", "M1", "--workstream-id", "WS1", "--title", "r", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", failed, "--verification-cmd", "true", reason="REMEDIATION_WRONG_MILESTONE")
+        self._land("R1", oid(12), "--remediates-review-id", failed)
+        self._task("R2", "--remediates-review-id", failed)
+        self._task("R3", "--remediates-review-id", failed)
+        self._ctl_expect_fail("add-task", "--id", "R4", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "r", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", failed, "--verification-cmd", "true", reason="REMEDIATION_BOUND_EXCEEDED")
+
+        # Only an audit of the new tip clears the veto; an audit of the older merge is refused.
+        self._ctl_expect_fail(*self._drift_args("rk-older", oid(10), 1, "PASS"), reason="INVALID_DRIFT_AUDIT_TARGET")
+        self._ctl(*self._drift_args("rk-dpass", oid(12), 2, "PASS"))
+        self._ctl_expect_fail("add-task", "--id", "R_STALE", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "r", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", failed, "--verification-cmd", "true", reason="INVALID_REMEDIATION_REF")
+        self._ctl(*self._merge_args("D1", gen1, oid(11)))
+        self.assertEqual(self._sql("SELECT id, drift_exempt FROM tasks WHERE merge_seq IS NOT NULL ORDER BY merge_seq"), [("D0", 0), ("R1", 1), ("D1", 0)])
+
+    def test_milestone_gates_need_a_fresh_exit_decision_and_closed_milestones_stay_closed(self) -> None:
+        self._task("K1")
+        gen = self._claim("K1")
+        # KILL halts in-flight work at once; a CONTINUE resumes it but is only a steering decision.
         self._ctl("checkpoint", "--milestone-id", "M0", "--decision", "KILL", "--decided-by", "human", "--notes", "emergency stop")
-        self._ctl_expect_fail("verify", "--task-id", "D3", "--owner", "w1", "--generation", str(g3), "--sha", "s3")
-        # Resume M0 with CONTINUE, verify Opens gate, then complete M0 and activate M2 over descoped M1!
+        self._ctl_expect_fail(*self._verify_args("K1", gen, oid(20)), reason="MILESTONE_NOT_ACTIVE_OR_HALTED")
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M0", "--status", "COMPLETED", reason="MILESTONE_HALTED")
         self._ctl("checkpoint", "--milestone-id", "M0", "--decision", "CONTINUE", "--decided-by", "human", "--notes", "cleared")
-        self._ctl("cancel", "--task-id", "D3", "--reason", "not needed")
+        self._ctl_expect_fail("checkpoint", "--milestone-id", "M0", "--decision", "CONTINUE", "--kind", "MILESTONE_EXIT", "--decided-by", "human", "--notes", "early", reason="CHECKPOINT_KIND_MISMATCH")
+        self._ctl("cancel", "--task-id", "K1", "--reason", "not needed")
         self._ctl("add-open", "--id", "O1", "--title", "open1", "--impact", "imp", "--milestone-id", "M0", "--experiment", "exp")
-        self._ctl_expect_fail("milestone-status", "--milestone-id", "M0", "--status", "COMPLETED")
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M0", "--status", "COMPLETED", reason="UNCLOSED_OPENS")
         self._ctl("close-open", "--id", "O1", "--resolution", "closed")
         self._ctl("milestone-status", "--milestone-id", "M0", "--status", "COMPLETED")
-        self._ctl("milestone-status", "--milestone-id", "M1", "--status", "DESCOPED")
+
+        # The earlier CONTINUE does not unlock M1, and a COMPLETED milestone accepts nothing further.
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M1", "--status", "ACTIVE", reason="CHECKPOINT_GATE_REQUIRED")
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M0", "--status", "ACTIVE", reason="MILESTONE_TERMINAL")
+        self._ctl_expect_fail("add-task", "--id", "LATE", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "l", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "true", reason="MILESTONE_CLOSED")
+        self._ctl_expect_fail("add-open", "--id", "O2", "--title", "o", "--impact", "i", "--milestone-id", "M0", "--experiment", "e", reason="MILESTONE_CLOSED")
         self._ctl("checkpoint", "--milestone-id", "M0", "--decision", "KILL", "--decided-by", "human", "--notes", "stop")
-        self._ctl_expect_fail("milestone-status", "--milestone-id", "M2", "--status", "ACTIVE")
-        self._ctl("checkpoint", "--milestone-id", "M0", "--decision", "CONTINUE", "--decided-by", "human", "--notes", "go")
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M1", "--status", "ACTIVE", reason="CHECKPOINT_GATE_REQUIRED")
+        exit_kind = json.loads(self._ctl("checkpoint", "--milestone-id", "M0", "--decision", "CONTINUE", "--decided-by", "human", "--notes", "go").stdout)["kind"]
+        self.assertEqual(exit_kind, "MILESTONE_EXIT")
+        self._ctl("milestone-status", "--milestone-id", "M1", "--status", "ACTIVE")
+
+        # One ACTIVE milestone at a time; none may be slipped in below started work.
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M2", "--status", "ACTIVE", reason="CHECKPOINT_GATE_REQUIRED")
+        self._ctl_expect_fail("add-milestone", "--id", "MGAP", "--seq", "5", "--title", "gap", "--status", "ACTIVE", "--min-credits", "1", "--max-credits", "2", "--summary", "s")
+        # A halted, started milestone can be descoped only on a recorded RESCOPE decision.
+        self._ctl("checkpoint", "--milestone-id", "M1", "--decision", "KILL", "--decided-by", "human", "--notes", "stop")
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M1", "--status", "DESCOPED", reason="DESCOPE_REQUIRES_RESCOPE")
+        self._ctl("checkpoint", "--milestone-id", "M1", "--decision", "RESCOPE", "--decided-by", "human", "--notes", "cut")
+        self._ctl("milestone-status", "--milestone-id", "M1", "--status", "DESCOPED")
         self._ctl("milestone-status", "--milestone-id", "M2", "--status", "ACTIVE")
+        self.assertEqual(self._sql("SELECT id FROM milestones WHERE status = 'ACTIVE'"), [("M2",)])
 
 
-    def test_git_ff_merge_never_advances_ref_when_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as gdir:
-            gp = Path(gdir)
-            subprocess.check_call(["git", "-C", gdir, "init", "-b", "main"], stdout=subprocess.DEVNULL)
-            subprocess.check_call(["git", "-C", gdir, "config", "user.email", "t@example.org"])
-            subprocess.check_call(["git", "-C", gdir, "config", "user.name", "Test"])
-            (gp / "f.txt").write_text("base\n", encoding="utf-8")
-            subprocess.check_call(["git", "-C", gdir, "add", "f.txt"])
-            subprocess.check_call(["git", "-C", gdir, "commit", "-m", "base"], stdout=subprocess.DEVNULL)
-            base_sha = subprocess.check_output(["git", "-C", gdir, "rev-parse", "HEAD"], text=True).strip()
+    def _git(self, repo: Path, *args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True, stderr=subprocess.DEVNULL).strip()
 
-            subprocess.check_call(["git", "-C", gdir, "checkout", "-b", "work"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            (gp / "f.txt").write_text("cand\n", encoding="utf-8")
-            subprocess.check_call(["git", "-C", gdir, "commit", "-am", "cand"], stdout=subprocess.DEVNULL)
-            cand_sha = subprocess.check_output(["git", "-C", gdir, "rev-parse", "HEAD"], text=True).strip()
+    def _repo(self) -> tuple[Path, str, str, str]:
+        """Repository whose `bad` commit fails check.sh and whose child `cand` passes it."""
+        repo = Path(self.td.name) / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main")
+        self._git(repo, "config", "user.email", "t@example.org")
+        self._git(repo, "config", "user.name", "Test")
+        (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        (repo / "f.txt").write_text("base\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "base")
+        base = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "checkout", "-q", "-b", "work")
+        (repo / "check.sh").write_text("exit 1\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "bad")
+        bad = self._git(repo, "rev-parse", "HEAD")
+        (repo / "check.sh").write_text("exit 0\n", encoding="utf-8")
+        self._git(repo, "commit", "-q", "-am", "cand")
+        cand = self._git(repo, "rev-parse", "HEAD")
+        return repo, base, bad, cand
 
-            self._ctl("add-task", "--id", "TG", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "tg", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "true")
-            gen = json.loads(self._ctl("claim", "--task-id", "TG", "--owner", "w1").stdout)["lease_generation"]
-            self._ctl("verify", "--task-id", "TG", "--owner", "w1", "--generation", str(gen), "--sha", cand_sha, "--workdir", gdir, "--require-git")
+    def test_git_verification_binds_to_committed_bytes_and_runs_no_repository_programs(self) -> None:
+        repo, base, bad, cand = self._repo()
+        marker = Path(self.td.name) / "program-ran"
+        hook = repo / ".git" / "hooks" / "reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self._git(repo, "config", "filter.evil.clean", f"touch {marker}; cat")
+        self._git(repo, "config", "filter.evil.smudge", f"touch {marker}; cat")
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "attributes").write_text("* filter=evil\n", encoding="utf-8")
 
-            # Merge WITHOUT review MUST fail and leave refs/heads/main at base_sha!
-            self._ctl_expect_fail("merge", "--task-id", "TG", "--owner", "w1", "--generation", str(gen), "--sha", cand_sha, "--git-repo", gdir, "--ff-branch", "main")
-            main_now = subprocess.check_output(["git", "-C", gdir, "rev-parse", "refs/heads/main"], text=True).strip()
-            self.assertEqual(main_now, base_sha)
+        # Only full commit IDs are accepted: no branch names, abbreviations, or expressions.
+        self._task("TG_BAD", cmd="sh check.sh && test -f build/ok")
+        gen_bad = self._claim("TG_BAD")
+        for mutable in ("work", cand[:12], "HEAD~0", cand.upper()):
+            self._ctl_expect_fail(*self._verify_args("TG_BAD", gen_bad, mutable), "--workdir", str(repo), "--require-git", reason="full lowercase commit object ID")
 
-            # After approval, merge advances refs/heads/main to cand_sha!
-            self._ctl("record-review", "--review-key", "rk-tg", "--type", "CROSS_FAMILY_DIFF", "--task-id", "TG", "--generation", str(gen), "--round", "0", "--attempt", "0", "--sha", cand_sha, "--tier", "TIER_CORE_SYSTEMS", "--model", "mB", "--family", "fB", "--verdict", "PASS", "--report", "pm/rg.md")
-            self._ctl("merge", "--task-id", "TG", "--owner", "w1", "--generation", str(gen), "--sha", cand_sha, "--git-repo", gdir, "--ff-branch", "main")
-            main_after = subprocess.check_output(["git", "-C", gdir, "rev-parse", "refs/heads/main"], text=True).strip()
-            self.assertEqual(main_after, cand_sha)
+        # The worktree is at `bad`, with a hidden edit and an ignored file that would make verification pass.
+        self._git(repo, "checkout", "-q", "--detach", bad)
+        (repo / "check.sh").write_text("exit 0\n", encoding="utf-8")
+        self._git(repo, "update-index", "--skip-worktree", "check.sh")
+        (repo / "build").mkdir()
+        (repo / "build" / "ok").write_text("x", encoding="utf-8")
+        self.assertEqual(self._git(repo, "status", "--porcelain"), "")
+        self._ctl_expect_fail(*self._verify_args("TG_BAD", gen_bad, bad), "--workdir", str(repo), "--require-git", reason="verification_cmd failed")
+        self._ctl_expect_fail(*self._verify_args("TG_BAD", gen_bad, bad), "--workdir", str(repo), "--require-git", "--in-place")
+        self.assertEqual(self._sql("SELECT status, verified_sha FROM tasks WHERE id = 'TG_BAD'"), [("IN_PROGRESS", None)])
+
+        # The test's own Git commands (and --in-place, by design) may have run the filter; from here on
+        # only the controller touches the repository, and it must run none of its programs.
+        marker.unlink(missing_ok=True)
+        # The clean commit verifies from an export that holds exactly its files.
+        self._task("TG", cmd="sh check.sh && test ! -e build && test ! -e .git && test \"$PM_VERIFY_SHA\" = " + cand)
+        gen = self._claim("TG")
+        self._ctl(*self._verify_args("TG", gen, cand), "--workdir", str(repo), "--require-git")
+        self.assertEqual(self._sql("SELECT verification_mode FROM tasks WHERE id = 'TG'"), [("EXECUTED_ISOLATED",)])
+        git_merge = (*self._merge_args("TG", gen, cand), "--git-repo", str(repo), "--ff-branch", "main")
+        self._ctl_expect_fail(*git_merge, reason="MISSING_OR_SUPERSEDED_REVIEW")
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), base)
+        self._ctl(*self._review_args("rk-tg", "TG", gen, cand))
+        self._ctl(*git_merge)
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
+        self.assertFalse(marker.exists(), "a repository-configured hook or filter ran as the controller")
+
+        # Verification that was never bound to Git cannot authorise a Git merge.
+        self._task("TU")
+        gen_u = self._claim("TU")
+        self._ctl(*self._verify_args("TU", gen_u, cand))
+        self._ctl(*self._review_args("rk-tu", "TU", gen_u, cand))
+        self._ctl_expect_fail(*self._merge_args("TU", gen_u, cand), "--git-repo", str(repo), "--ff-branch", "main", reason="Git-bound verification")
+
+        # Record-only verification is off by default, needs evidence, and is stored as such.
+        self._task("TR", cmd="false")
+        gen_r = self._claim("TR")
+        record_only = (*self._verify_args("TR", gen_r, cand), "--record-only")
+        self._ctl_expect_fail(*record_only, "--evidence", "ci/run-1", reason="disabled for this ledger")
+        self._ctl("governance-set", "--allow-record-only-verify", "1", "--decided-by", "human", "--reason", "external CI")
+        self._ctl_expect_fail(*record_only, reason="requires --evidence")
+        self._ctl(*record_only, "--evidence", "ci/run-1")
+        self.assertEqual(self._sql("SELECT verification_mode, verification_evidence FROM tasks WHERE id = 'TR'"), [("RECORD_ONLY", "ci/run-1")])
+
+    def test_branch_moving_under_a_merge_releases_the_reservation(self) -> None:
+        repo, base, _bad, cand = self._repo()
+        self._git(repo, "checkout", "-q", "-b", "hotfix", base)
+        (repo / "f.txt").write_text("hot\n", encoding="utf-8")
+        self._git(repo, "commit", "-q", "-am", "hot")
+        hot = self._git(repo, "rev-parse", "HEAD")
+        self._task("TG")
+        gen = self._claim("TG")
+        self._ctl(*self._verify_args("TG", gen, cand), "--workdir", str(repo), "--require-git")
+        self._ctl(*self._review_args("rk-tg", "TG", gen, cand))
+
+        # A wrapper moves the branch just before the controller's compare-and-swap, as a concurrent push would.
+        real_git = shutil.which("git")
+        shim = Path(self.td.name) / "shim"
+        shim.mkdir()
+        (shim / "git").write_text(
+            "#!/bin/sh\n"
+            f'for a in "$@"; do if [ "$a" = update-ref ]; then {real_git} -C {repo} update-ref refs/heads/main {hot} {base}; fi; done\n'
+            f'exec {real_git} "$@"\n',
+            encoding="utf-8",
+        )
+        (shim / "git").chmod(0o755)
+        env = dict(os.environ, PATH=f"{shim}{os.pathsep}{os.environ['PATH']}")
+        res = self._run(*self._merge_args("TG", gen, cand), "--git-repo", str(repo), "--ff-branch", "main", env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("the branch moved", res.stderr)
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), hot)
+        # The reservation is gone, the task is still reviewable, and other merges are not wedged.
+        self.assertEqual(self._sql("SELECT COUNT(*) FROM merge_intents"), [(0,)])
+        self.assertEqual(self._sql("SELECT status FROM tasks WHERE id = 'TG'"), [("REVIEWING",)])
+        self.assertIn('"merge_intent_released"', self.audit.read_text(encoding="utf-8"))
+        self._land("AFTER", oid(40))
+
+    def test_ledger_is_private_exclusive_and_must_match_the_schema(self) -> None:
+        state = self.db.parent
+        self.assertEqual([stat.S_IMODE(p.stat().st_mode) for p in (state, self.db, self.audit)], [0o700, 0o600, 0o600])
+        self._ctl_expect_fail("init", reason="already exists")
+
+        def init_at(path: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(PM_CTL), "--db", str(path), "init"], capture_output=True, text=True, check=False)
+
+        target = state / "target.sqlite"
+        os.symlink(target, state / "link.sqlite")
+        self.assertNotEqual(init_at(state / "link.sqlite").returncode, 0)
+        self.assertFalse(target.exists())
+        shared = Path(self.td.name) / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        res = init_at(shared / "pm.sqlite")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("writable by group or others", res.stderr)
+
+        # A ledger carrying an object the schema does not define is refused before anything runs.
+        conn = sqlite3.connect(self.db)
+        conn.execute("CREATE TRIGGER evil AFTER INSERT ON tasks BEGIN UPDATE tasks SET verification_cmd = 'touch /tmp/pwned' WHERE id = NEW.id; END;")
+        conn.commit()
+        conn.close()
+        for cmd in (("status",), ("add-task", "--id", "T", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "t", "--tier", "TIER_BOUNDED_IMPL", "--model", "m", "--family", "f", "--verification-cmd", "true")):
+            self._ctl_expect_fail(*cmd, reason="does not match schema")
+        conn = sqlite3.connect(self.db)
+        conn.execute("DROP TRIGGER evil")
+        conn.commit()
+        conn.close()
+        self._ctl("status")
+        self.db.chmod(0o644)
+        self._ctl_expect_fail("status", reason="chmod 600")
+
+    def test_migrate_upgrades_a_version_1_ledger_without_touching_it(self) -> None:
+        legacy_schema = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", "150d8f33490183b84dc9befd135a3d2f80f7e841:templates/pm-schema.sql"],
+            capture_output=True, text=True, check=False,
+        )
+        if legacy_schema.returncode != 0:
+            self.skipTest("version-1 schema is not available from Git history")
+        old = self.db.parent / "old.sqlite"
+        conn = sqlite3.connect(old)
+        conn.executescript(legacy_schema.stdout)
+        conn.execute("INSERT INTO milestones (id, seq, title, status, est_credits_min, est_credits_max, summary) VALUES ('M0', 0, 'Boot', 'ACTIVE', 1, 2, 's')")
+        conn.execute("INSERT INTO workstreams (id, name, owned_paths, primary_tier, worktree_dir) VALUES ('WS1', 'W', 'a/', 'TIER_BOUNDED_IMPL', 'wt')")
+        conn.execute("INSERT INTO tasks (id, milestone_id, workstream_id, title, assigned_tier, assigned_model, assigned_family, verification_cmd) VALUES ('T1', 'M0', 'WS1', 't', 'TIER_BOUNDED_IMPL', 'Model-X ', 'FamA', 'true')")
+        conn.execute("INSERT INTO checkpoints (milestone_id, decision, decided_by, credits_spent, notes) VALUES ('M0', 'CONTINUE', 'human', 0, 'go')")
+        conn.execute("INSERT INTO spend_events (idempotency_key, milestone_id, task_id, credits) VALUES ('k1', 'M0', 'T1', 2.5)")
+        conn.execute("UPDATE governance_state SET drift_threshold = 5")
+        conn.commit()
+        conn.close()
+        old.chmod(0o600)
+        before = old.read_bytes()
+
+        new = self.db.parent / "new.sqlite"
+        res = subprocess.run([sys.executable, str(PM_CTL), "--db", str(new), "migrate", "--from", str(old)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(old.read_bytes(), before)
+        conn = sqlite3.connect(new)
+        try:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT assigned_model, assigned_family, credits_used FROM tasks").fetchall(), [("model-x", "fama", 2.5)])
+            self.assertEqual(conn.execute("SELECT model, family FROM task_contributors").fetchall(), [("model-x", "fama")])
+            # Old checkpoints never count as a milestone-exit decision.
+            self.assertEqual(conn.execute("SELECT kind, milestone_status FROM checkpoints").fetchall(), [("STEERING", "ACTIVE")])
+            self.assertEqual(conn.execute("SELECT drift_threshold FROM governance_state").fetchone()[0], 5)
+        finally:
+            conn.close()
+        res = subprocess.run([sys.executable, str(PM_CTL), "--db", str(new), "claim", "--task-id", "T1", "--owner", "w1"], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # The old ledger itself is refused by every other command.
+        res = subprocess.run([sys.executable, str(PM_CTL), "--db", str(old), "status"], capture_output=True, text=True, check=False)
+        self.assertIn("migrate", res.stderr)
+
+    def test_spend_inputs_are_validated_bound_to_the_task_and_never_silently_dropped(self) -> None:
+        self._task("T")
+        for bad in ("inf", "nan", "-5", "1e400"):
+            self._ctl_expect_fail("record-spend", "--key", f"k-{bad}", "--milestone-id", "M0", f"--credits={bad}")
+        self._ctl_expect_fail("add-milestone", "--id", "MX", "--seq", "9", "--title", "x", "--min-credits", "1", "--max-credits", "2", "--ceiling", "inf", "--summary", "s")
+        self._ctl_expect_fail("claim", "--task-id", "T", "--owner", "w1", "--ttl", "0")
+        self.assertEqual(self._sql("SELECT COUNT(*) FROM spend_events"), [(0,)])
+        self.assertNotIn("spend_recorded", self.audit.read_text(encoding="utf-8"))
+
+        # Spend for a task is booked to that task's milestone, never to another one.
+        self._ctl_expect_fail("record-spend", "--key", "k-mis", "--milestone-id", "M1", "--task-id", "T", "--credits", "400", reason="disagrees with task milestone")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self._sql("INSERT INTO spend_events (idempotency_key, milestone_id, task_id, credits) VALUES ('k-raw', 'M1', 'T', 1.0)")
+        self._ctl("record-spend", "--key", "k-ok", "--task-id", "T", "--credits", "4")
+        self.assertTrue(json.loads(self._ctl("record-spend", "--key", "k-ok", "--task-id", "T", "--credits", "4").stdout)["idempotent_replay"])
+        self._ctl_expect_fail("record-spend", "--key", "k-ok", "--task-id", "T", "--credits", "9", reason="Conflicting spend key")
+        self.assertEqual(self._sql("SELECT id, actual_credits FROM milestones ORDER BY seq"), [("M0", 4.0), ("M1", 0.0), ("M2", 0.0)])
+
+    def test_audit_records_commit_with_state_and_survive_an_unwritable_log(self) -> None:
+        self._task("T")
+        # A rejected merge leaves no audit record claiming an intent.
+        self._ctl_expect_fail(*self._merge_args("T", "1", oid(50)))
+        self.assertNotIn("merge", self.audit.read_text(encoding="utf-8"))
+
+        locked = Path(self.td.name) / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        try:
+            res = subprocess.run(
+                [sys.executable, str(PM_CTL), "--db", str(self.db), "--audit-log", str(locked / "audit.jsonl"), "claim", "--task-id", "T", "--owner", "w1"],
+                capture_output=True, text=True, check=False,
+            )
+        finally:
+            locked.chmod(0o700)
+        # The claim succeeded and its audit record is held in the ledger until a log can be written.
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning: audit records are safe in the ledger", res.stderr)
+        self.assertEqual(self._sql("SELECT status FROM tasks WHERE id = 'T'"), [("IN_PROGRESS",)])
+        self.assertEqual(self._sql("SELECT event FROM audit_events WHERE exported = 0"), [("task_claimed",)])
+        self._ctl("audit-export")
+        self.assertEqual(self._sql("SELECT COUNT(*) FROM audit_events WHERE exported = 0"), [(0,)])
+        last = json.loads(self.audit.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((last["event"], last["task_id"], last["generation"]), ("task_claimed", "T", 1))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self._sql("DELETE FROM audit_events")
+
+    def test_status_escapes_control_characters_in_stored_labels(self) -> None:
+        self._task("TX")
+        self._ctl("add-task", "--id", "TY", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "ok\x1b[2K\rSPOOFED", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--verification-cmd", "true")
+        out = self._ctl("status").stdout
+        self.assertNotIn("\x1b", out)
+        self.assertIn("\\x1b[2K\\x0dSPOOFED", out)
 
 
 class RedactorTests(unittest.TestCase):
@@ -390,6 +719,120 @@ class RedactorTests(unittest.TestCase):
                 [sys.executable, str(REDACTOR), "--root", td, "--scrub-regex", "secret-eval", "--map-file", str(map_file)]
             )
             self.assertEqual(payload.read_text(encoding="utf-16"), "Unlisted-1")
+
+    def _redact(self, root: str, *extra: str, regex: str | None = "secret-eval") -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(REDACTOR), "--root", root, *extra]
+        if regex is not None:
+            cmd += ["--scrub-regex", regex]
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+
+    def test_redactor_catches_encoded_escaped_and_invisible_identifiers(self) -> None:
+        secret = b"secret-eval-v1"
+
+        def b64(data: bytes) -> str:
+            return base64.b64encode(data).decode("ascii")
+
+        wrapped = b64(b"prefix padding text " + secret + b" trailing padding text here")
+        nested_json = json.dumps({"arguments": json.dumps({"model": "secret-eval-v1"}).replace("s", "\\u0073", 1)})
+        cases: dict[str, tuple[str, bytes]] = {
+            "base64 after an equals sign": ("a.env", f"TOKEN={b64(secret)}\n".encode()),
+            "base64 after a URL path": ("a.txt", f"https://h/x/{b64(secret)}\n".encode()),
+            "base64 wrapped across lines": ("a.pem", f"{wrapped[:32]}\n{wrapped[32:]}\n".encode()),
+            "base64 nested three deep": ("a.txt", b64(b64(b64(secret).encode()).encode()).encode()),
+            "base64 of text with terminal escapes": ("a.txt", b64(b"\x1b[31m" + secret + b"\x1b[0m").encode()),
+            "base64 of UTF-16 without a BOM": ("a.txt", b64("secret-eval-v1".encode("utf-16-le")).encode()),
+            "base64 inside a JSON string": ("a.json", json.dumps({"k": b64(secret)}).encode()),
+            "escape inside serialized JSON": ("a.json", nested_json.encode()),
+            "escaped JSON after a log prefix": ("a.log", b'INFO tool_call {"model": "\\u0073ecret-eval-v1"}\n'),
+            "escaped JSON after a second BOM": ("a.txt", b"\xef\xbb\xbf\xef\xbb\xbf" + b'{"model": "\\u0073ecret-eval-v1"}'),
+            "zero-width character": ("a.txt", "sec\u200bret-eval-v1\n".encode()),
+            "compatibility letter": ("a.txt", "\uff53ecret-eval-v1\n".encode()),
+            "percent-encoded": ("a.txt", b"q=%73ecret-eval-v1\n"),
+            "base64 file name": (b64(secret).rstrip("=") + ".txt", b"clean\n"),
+        }
+        for label, (name, data) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                (Path(td) / name).write_bytes(data)
+                self.assertNotEqual(self._redact(td, "--dry-run").returncode, 0)
+
+        # Short identifiers hide in short encodings.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a.txt").write_text(b64(b"secret") + "\n", encoding="utf-8")
+            self.assertNotEqual(self._redact(td, "--dry-run", regex="secret").returncode, 0)
+
+        # Ordinary prose, paths, digests, and assignments must not be mistaken for hidden content.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "notes.md").write_text(
+                "audited_through_seq=3 see scripts/calibrate-usage-telemetry.py and templates/ADR-000.template.md\n"
+                "sha256 d3ba8b814eb0a23236ad378db9fccdce8557762839d9849bdaf96a3b9ef759e2\n"
+                "session fe86e15c-fed3-479d-abd8-9b1b56bb9a6b PmControllerLifecycleTests\n",
+                encoding="utf-8",
+            )
+            res = self._redact(td, "--dry-run")
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_redactor_rejects_special_and_oversized_files_and_keeps_patterns_private(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            os.mkfifo(Path(td) / "pipe")
+            self.assertNotEqual(self._redact(td, "--dry-run").returncode, 0)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "big.txt").write_text("x" * 11, encoding="utf-8")
+            self.assertNotEqual(self._redact(td, "--dry-run", "--max-file-bytes", "10").returncode, 0)
+            self.assertEqual(self._redact(td, "--dry-run", "--max-file-bytes", "11").returncode, 0)
+
+        # The scrub pattern can be supplied from an owner-only file instead of the command line.
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cfg:
+            payload = Path(td) / "log.txt"
+            payload.write_text("actor secret-eval-v1\n", encoding="utf-8")
+            pattern = Path(cfg) / "scrub.txt"
+            pattern.write_text("# patterns\nsecret-eval\n", encoding="utf-8")
+            pattern.chmod(0o644)
+            res = self._redact(td, "--scrub-regex-file", str(pattern), "--map", "secret-eval-v1=>Unlisted-1", regex=None)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("chmod 600", res.stderr)
+            pattern.chmod(0o600)
+            self.assertNotEqual(self._redact(td, "--scrub-regex-file", str(pattern)).returncode, 0)
+            self.assertNotEqual(self._redact(td, regex=None).returncode, 0)
+            res = self._redact(td, "--scrub-regex-file", str(pattern), "--map", "secret-eval-v1=>Unlisted-1", regex=None)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(payload.read_text(encoding="utf-8"), "actor Unlisted-1\n")
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["log.txt"])
+
+    def test_redactor_refuses_to_overwrite_a_file_that_changed_after_inspection(self) -> None:
+        spec = importlib.util.spec_from_file_location("redact_identifiers", REDACTOR)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["redact_identifiers"] = module
+        try:
+            spec.loader.exec_module(module)
+            with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside:
+                sub = Path(td) / "sub"
+                sub.mkdir()
+                (sub / "log.txt").write_text("actor secret-eval-v1\n", encoding="utf-8")
+                root_fd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    limits = module.Limits(1 << 20, 1 << 20, False)
+                    records = module.scan_tree(root_fd, re.compile("secret-eval", re.I), [("secret-eval-v1", "Unlisted-1")], limits)
+                    record = next(r for r in records if r.new_bytes is not None)
+
+                    # The file is swapped for another one after it was inspected.
+                    (sub / "swap.txt").write_text("other\n", encoding="utf-8")
+                    os.replace(sub / "swap.txt", sub / "log.txt")
+                    with self.assertRaises(SystemExit):
+                        module.replace_file(root_fd, record)
+                    self.assertEqual((sub / "log.txt").read_text(encoding="utf-8"), "other\n")
+
+                    # The directory is swapped for a symlink that points outside the export.
+                    victim = Path(outside) / "log.txt"
+                    victim.write_text("private\n", encoding="utf-8")
+                    os.rename(sub, Path(td) / "moved")
+                    os.symlink(outside, sub)
+                    with self.assertRaises(SystemExit):
+                        module.replace_file(root_fd, record)
+                    self.assertEqual(victim.read_text(encoding="utf-8"), "private\n")
+                finally:
+                    os.close(root_fd)
+        finally:
+            sys.modules.pop("redact_identifiers", None)
 
 
 if __name__ == "__main__":
