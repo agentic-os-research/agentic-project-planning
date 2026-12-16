@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -167,8 +168,8 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self.audit = Path(self.td.name) / "state" / "audit.jsonl"
         self._ctl("init")
         self._ctl("add-milestone", "--id", "M0", "--seq", "0", "--title", "Boot", "--status", "ACTIVE", "--min-credits", "100", "--max-credits", "200", "--ceiling", "500", "--summary", "s")
-        self._ctl("add-milestone", "--id", "M1", "--seq", "1", "--title", "DescopeMe", "--status", "PLANNED", "--min-credits", "100", "--max-credits", "200", "--summary", "s")
-        self._ctl("add-milestone", "--id", "M2", "--seq", "2", "--title", "MVP", "--status", "PLANNED", "--min-credits", "200", "--max-credits", "400", "--summary", "s")
+        self._ctl("add-milestone", "--id", "M1", "--seq", "10", "--title", "DescopeMe", "--status", "PLANNED", "--min-credits", "100", "--max-credits", "200", "--summary", "s")
+        self._ctl("add-milestone", "--id", "M2", "--seq", "20", "--title", "MVP", "--status", "PLANNED", "--min-credits", "200", "--max-credits", "400", "--summary", "s")
         self._ctl("add-workstream", "--id", "WS1", "--name", "W", "--owned-paths", "a/", "--primary-tier", "TIER_BOUNDED_IMPL", "--worktree-dir", "wt/1")
 
     def tearDown(self) -> None:
@@ -204,8 +205,8 @@ class PmControllerLifecycleTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def _task(self, tid: str, *extra: str, model: str = "mA", family: str = "fA", cmd: str = "true", milestone: str = "M0") -> None:
-        self._ctl("add-task", "--id", tid, "--milestone-id", milestone, "--workstream-id", "WS1", "--title", tid, "--tier", "TIER_BOUNDED_IMPL", "--model", model, "--family", family, "--verification-cmd", cmd, *extra)
+    def _task(self, tid: str, *extra: str, model: str = "mA", family: str = "fA", cmd: str = "true", milestone: str = "M0", tier: str = "TIER_BOUNDED_IMPL") -> None:
+        self._ctl("add-task", "--id", tid, "--milestone-id", milestone, "--workstream-id", "WS1", "--title", tid, "--tier", tier, "--model", model, "--family", family, "--verification-cmd", cmd, *extra)
 
     def _claim(self, tid: str) -> str:
         return str(json.loads(self._ctl("claim", "--task-id", tid, "--owner", "w1").stdout)["lease_generation"])
@@ -223,8 +224,8 @@ class PmControllerLifecycleTests(unittest.TestCase):
         extra = ("--p1", "1") if verdict == "CHANGES_REQUIRED" else ()
         return ("record-review", "--review-key", key, "--milestone-id", "M0", "--type", "DRIFT_SCOPE_AUDIT", "--sha", sha, "--covered-seq", str(seq), "--tier", "TIER_DRIFT_AUDIT", "--model", model, "--family", family, "--verdict", verdict, "--report", "pm/a.md", *extra)
 
-    def _land(self, tid: str, sha: str, *task_extra: str) -> None:
-        self._task(tid, *task_extra)
+    def _land(self, tid: str, sha: str, *task_extra: str, **task_kw: str) -> None:
+        self._task(tid, *task_extra, **task_kw)
         gen = self._claim(tid)
         self._ctl(*self._verify_args(tid, gen, sha))
         self._ctl(*self._review_args(f"rk-{tid}", tid, gen, sha))
@@ -325,16 +326,23 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self._ctl(*self._review_args("rk-D1", "D1", gen1, oid(11)))
         self._ctl_expect_fail(*self._merge_args("D1", gen1, oid(11)), reason="DRIFT_VETO_OUTSTANDING")
         self._ctl_expect_fail(*self._drift_args("rk-second-opinion", oid(10), 1, "PASS"), reason="DRIFT_VETO_UNRESOLVED")
+        # The veto holds for every tier: unrelated core work cannot move the tip to get it cleared.
+        self._task("CORE", model="mX", family="fX", tier="TIER_CORE_SYSTEMS")
+        gen_core = self._claim("CORE")
+        self._ctl(*self._verify_args("CORE", gen_core, oid(13)))
+        self._ctl(*self._review_args("rk-CORE", "CORE", gen_core, oid(13)))
+        self._ctl_expect_fail(*self._merge_args("CORE", gen_core, oid(13)), reason="DRIFT_VETO_OUTSTANDING")
 
         # Remediation is bounded per audit and stays in the audited milestone.
         self._ctl_expect_fail("add-task", "--id", "R_OTHER", "--milestone-id", "M1", "--workstream-id", "WS1", "--title", "r", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", failed, "--verification-cmd", "true", reason="REMEDIATION_WRONG_MILESTONE")
-        self._land("R1", oid(12), "--remediates-review-id", failed)
+        self._land("R1", oid(12), "--remediates-review-id", failed, model="mR", family="fR", tier="TIER_CORE_SYSTEMS")
         self._task("R2", "--remediates-review-id", failed)
         self._task("R3", "--remediates-review-id", failed)
         self._ctl_expect_fail("add-task", "--id", "R4", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "r", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", failed, "--verification-cmd", "true", reason="REMEDIATION_BOUND_EXCEEDED")
 
         # Only an audit of the new tip clears the veto; an audit of the older merge is refused.
         self._ctl_expect_fail(*self._drift_args("rk-older", oid(10), 1, "PASS"), reason="INVALID_DRIFT_AUDIT_TARGET")
+        self._ctl_expect_fail(*self._drift_args("rk-own-fix", oid(12), 2, "PASS", model="mR"), reason="SELF_DRIFT_AUDIT_FORBIDDEN")
         self._ctl(*self._drift_args("rk-dpass", oid(12), 2, "PASS"))
         self._ctl_expect_fail("add-task", "--id", "R_STALE", "--milestone-id", "M0", "--workstream-id", "WS1", "--title", "r", "--tier", "TIER_BOUNDED_IMPL", "--model", "mA", "--family", "fA", "--remediates-review-id", failed, "--verification-cmd", "true", reason="INVALID_REMEDIATION_REF")
         self._ctl(*self._merge_args("D1", gen1, oid(11)))
@@ -368,7 +376,12 @@ class PmControllerLifecycleTests(unittest.TestCase):
 
         # One ACTIVE milestone at a time; none may be slipped in below started work.
         self._ctl_expect_fail("milestone-status", "--milestone-id", "M2", "--status", "ACTIVE", reason="CHECKPOINT_GATE_REQUIRED")
-        self._ctl_expect_fail("add-milestone", "--id", "MGAP", "--seq", "5", "--title", "gap", "--status", "ACTIVE", "--min-credits", "1", "--max-credits", "2", "--summary", "s")
+        gap = ("add-milestone", "--id", "MGAP", "--seq", "5", "--title", "gap", "--min-credits", "1", "--max-credits", "2", "--summary", "s")
+        self._ctl_expect_fail("add-milestone", "--id", "MABOVE", "--seq", "15", "--title", "above", "--status", "ACTIVE", "--min-credits", "1", "--max-credits", "2", "--summary", "s", reason="CHECKPOINT_GATE_REQUIRED")
+        self._ctl_expect_fail(*gap, "--status", "ACTIVE", reason="MILESTONE_ORDER_VIOLATION")
+        self._ctl(*gap)
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "MGAP", "--status", "ACTIVE", reason="MILESTONE_ORDER_VIOLATION")
+        self._ctl("milestone-status", "--milestone-id", "MGAP", "--status", "DESCOPED")
         # A halted, started milestone can be descoped only on a recorded RESCOPE decision.
         self._ctl("checkpoint", "--milestone-id", "M1", "--decision", "KILL", "--decided-by", "human", "--notes", "stop")
         self._ctl_expect_fail("milestone-status", "--milestone-id", "M1", "--status", "DESCOPED", reason="DESCOPE_REQUIRES_RESCOPE")
@@ -448,6 +461,23 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
         self.assertFalse(marker.exists(), "a repository-configured hook or filter ran as the controller")
 
+        # A crafted tree that uses one name for a symlink and a directory cannot write outside the export.
+        victim = Path(self.td.name) / "victim"
+        victim.mkdir()
+
+        def git_in(data: bytes, *args: str) -> str:
+            return subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True, check=True).stdout.decode().strip()
+
+        link = git_in(str(victim).encode(), "hash-object", "-w", "--stdin")
+        blob = git_in(b"owned\n", "hash-object", "-w", "--stdin")
+        subtree = git_in(f"100644 blob {blob}\tpwned\n".encode(), "mktree")
+        raw_tree = b"120000 a\0" + bytes.fromhex(link) + b"40000 a\0" + bytes.fromhex(subtree)
+        crafted = git_in(b"", "commit-tree", "-m", "crafted", git_in(raw_tree, "hash-object", "-t", "tree", "-w", "--literally", "--stdin"))
+        self._task("TEVIL")
+        gen_evil = self._claim("TEVIL")
+        self._ctl_expect_fail(*self._verify_args("TEVIL", gen_evil, crafted), "--workdir", str(repo), "--require-git", reason="both a file and a directory")
+        self.assertEqual(list(victim.iterdir()), [])
+
         # Verification that was never bound to Git cannot authorise a Git merge.
         self._task("TU")
         gen_u = self._claim("TU")
@@ -497,6 +527,38 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self.assertEqual(self._sql("SELECT status FROM tasks WHERE id = 'TG'"), [("REVIEWING",)])
         self.assertIn('"merge_intent_released"', self.audit.read_text(encoding="utf-8"))
         self._land("AFTER", oid(40))
+
+    def test_interrupted_merge_is_settled_from_the_reflog_on_retry(self) -> None:
+        repo, _base, _bad, cand = self._repo()
+        self._task("TG")
+        gen = self._claim("TG")
+        self._ctl(*self._verify_args("TG", gen, cand), "--workdir", str(repo), "--require-git")
+        self._ctl(*self._review_args("rk-tg", "TG", gen, cand))
+        # The controller dies right after Git moved the branch, before the ledger commit.
+        real_git = shutil.which("git")
+        shim = Path(self.td.name) / "shim"
+        shim.mkdir()
+        (shim / "git").write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, subprocess, sys\n"
+            f"rc = subprocess.call([{real_git!r}, *sys.argv[1:]])\n"
+            "if 'update-ref' in sys.argv:\n"
+            "    os.kill(os.getppid(), signal.SIGKILL)\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        (shim / "git").chmod(0o755)
+        merge = (*self._merge_args("TG", gen, cand), "--git-repo", str(repo), "--ff-branch", "main")
+        res = self._run(*merge, env=dict(os.environ, PATH=f"{shim}{os.pathsep}{os.environ['PATH']}"))
+        self.assertEqual(res.returncode, -signal.SIGKILL)
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
+        self.assertEqual(self._sql("SELECT status FROM tasks WHERE id = 'TG'"), [("REVIEWING",)])
+        self.assertEqual(self._sql("SELECT ref_applied, settled FROM merge_intents"), [(0, 0)])
+        # Other work is held, not lost; the retry recognises its own update and settles it.
+        self._ctl_expect_fail("merge-release", "--task-id", "TG", reason="already moved")
+        self.assertTrue(json.loads(self._ctl(*merge).stdout)["recovered"])
+        self.assertEqual(self._sql("SELECT status, merge_seq FROM tasks WHERE id = 'TG'"), [("MERGED", 1)])
+        self.assertEqual(self._sql("SELECT ref_applied, settled FROM merge_intents"), [(1, 1)])
 
     def test_ledger_is_private_exclusive_and_must_match_the_schema(self) -> None:
         state = self.db.parent
@@ -552,6 +614,14 @@ class PmControllerLifecycleTests(unittest.TestCase):
         conn.close()
         old.chmod(0o600)
         before = old.read_bytes()
+
+        # A destination that already exists is refused and left exactly as it was.
+        existing = self.db.read_bytes()
+        res = subprocess.run([sys.executable, str(PM_CTL), "--db", str(self.db), "migrate", "--from", str(old)], capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.db.read_bytes(), existing)
+        self._ctl_expect_fail("migrate", "--from", str(self.db.parent / "missing.sqlite"))
+        self.assertTrue(self.db.exists())
 
         new = self.db.parent / "new.sqlite"
         res = subprocess.run([sys.executable, str(PM_CTL), "--db", str(new), "migrate", "--from", str(old)], capture_output=True, text=True, check=False)
@@ -634,6 +704,7 @@ class RedactorTests(unittest.TestCase):
             f.write_text('{"actor": "secret-eval-v1", "ok": true}\n', encoding="utf-8")
             mfile = Path(cfg) / "maps.txt"
             mfile.write_text("secret-eval-v1=>Unlisted-1\n", encoding="utf-8")
+            mfile.chmod(0o600)
             subprocess.check_call(
                 [sys.executable, str(REDACTOR), "--root", td, "--scrub-regex", "secret-eval", "--map-file", str(mfile)]
             )
@@ -715,6 +786,7 @@ class RedactorTests(unittest.TestCase):
             payload.write_text("secret-eval", encoding="utf-16")
             map_file = Path(cfg) / "maps.txt"
             map_file.write_text("secret-eval=>Unlisted-1\n", encoding="utf-8")
+            map_file.chmod(0o600)
             subprocess.check_call(
                 [sys.executable, str(REDACTOR), "--root", td, "--scrub-regex", "secret-eval", "--map-file", str(map_file)]
             )
@@ -748,12 +820,25 @@ class RedactorTests(unittest.TestCase):
             "zero-width character": ("a.txt", "sec\u200bret-eval-v1\n".encode()),
             "compatibility letter": ("a.txt", "\uff53ecret-eval-v1\n".encode()),
             "percent-encoded": ("a.txt", b"q=%73ecret-eval-v1\n"),
+            "escape after a malformed percent byte": ("a.txt", b"%ff \\u0073ecret-eval-v1\n"),
+            "unpadded base64 with a stray byte": ("a.txt", b64(b"\xff" + secret).encode()),
+            "base64 nested five deep": ("a.txt", b64(b64(b64(b64(b64(secret + b" ").encode()).encode()).encode()).encode()).encode()),
+            "base64 wrapped at twelve characters": ("a.txt", "\n".join(wrapped[i : i + 12] for i in range(0, len(wrapped), 12)).encode()),
+            "hexadecimal": ("a.txt", secret.hex().encode()),
+            "spaced hexadecimal": ("a.txt", " ".join(f"{b:02x}" for b in secret).encode()),
             "base64 file name": (b64(secret).rstrip("=") + ".txt", b"clean\n"),
         }
         for label, (name, data) in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as td:
                 (Path(td) / name).write_bytes(data)
                 self.assertNotEqual(self._redact(td, "--dry-run").returncode, 0)
+
+        # A repeated key inside embedded or serialized JSON must not hide the first value.
+        shadowed = '{"k": "secret\\"eval", "k": "clean"}'
+        for name, data in (("a.log", f"INFO {shadowed}\n"), ("a.json", json.dumps({"arguments": shadowed}))):
+            with self.subTest(f"shadowed duplicate key in {name}"), tempfile.TemporaryDirectory() as td:
+                (Path(td) / name).write_text(data, encoding="utf-8")
+                self.assertNotEqual(self._redact(td, "--dry-run", regex='secret"eval').returncode, 0)
 
         # Short identifiers hide in short encodings.
         with tempfile.TemporaryDirectory() as td:
@@ -792,6 +877,12 @@ class RedactorTests(unittest.TestCase):
             self.assertIn("chmod 600", res.stderr)
             pattern.chmod(0o600)
             self.assertNotEqual(self._redact(td, "--scrub-regex-file", str(pattern)).returncode, 0)
+            # A map file holds the same identifiers and gets the same rule.
+            maps = Path(cfg) / "maps.txt"
+            maps.write_text("secret-eval-v1=>Unlisted-1\n", encoding="utf-8")
+            maps.chmod(0o644)
+            res = self._redact(td, "--scrub-regex-file", str(pattern), "--map-file", str(maps), "--dry-run", regex=None)
+            self.assertIn("--map-file must be owned by you", res.stderr)
             self.assertNotEqual(self._redact(td, regex=None).returncode, 0)
             res = self._redact(td, "--scrub-regex-file", str(pattern), "--map", "secret-eval-v1=>Unlisted-1", regex=None)
             self.assertEqual(res.returncode, 0, res.stderr)

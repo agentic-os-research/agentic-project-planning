@@ -8,7 +8,8 @@ export, then refuses to write anything if a case-insensitive scrub regex still
 matches a file name, the text, or any of these derived views of it: Unicode
 NFKC form, text with invisible characters removed, text with `\\uXXXX`, `\\xXX`,
 percent and HTML-entity escapes decoded (repeatedly, to a fixed bound), JSON
-keys and values, and base64 payloads (wrapped, nested, UTF-8 or UTF-16).
+keys and values, and base64 or hexadecimal payloads (wrapped, nested, UTF-8,
+UTF-16, or mixed with stray bytes).
 
 Anything that cannot be inspected is rejected rather than reported clean: Git
 metadata, symlinks, special files, oversized files, binary or opaque content,
@@ -71,11 +72,11 @@ MAX_JSON_NESTING = 8
 MAX_DECODE_ATTEMPTS = 2_000_000
 
 BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
-BASE64_WRAPPED = re.compile(
-    r"(?:[A-Za-z0-9+/_-]{16,}={0,2}[ \t]*\r?\n[ \t]*)+[A-Za-z0-9+/_-]+={0,2}"
-)
+BASE64_LINE = re.compile(r"[A-Za-z0-9+/_-]{4,}={0,2}")
+BASE64_SPACED = re.compile(r"(?:[A-Za-z0-9+/_-]{4,}[ \t]+){2,}[A-Za-z0-9+/_-]{2,}={0,2}")
+HEX_RUN = re.compile(r"(?:[0-9A-Fa-f]{2}[ :]?){6,}")
 ESCAPE_SEQUENCE = re.compile(
-    r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}"
+    r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}|\\(/)"
 )
 
 
@@ -106,7 +107,15 @@ class FileRecord:
     new_bytes: bytes | None
 
 
+ASCII_CONTROL_DELETE = {
+    code: None for code in [*range(0x20), 0x7F] if chr(code) not in ALLOWED_CONTROL_CHARACTERS
+}
+BYTE_CONTROL_DELETE = {code: None for code in [*range(0x20), *range(0x7F, 0xA0)]}
+
+
 def strip_invisible(text: str) -> str:
+    if text.isascii():
+        return text.translate(ASCII_CONTROL_DELETE)
     return "".join(
         ch
         for ch in text
@@ -116,10 +125,16 @@ def strip_invisible(text: str) -> str:
 
 
 def decode_escapes(text: str) -> str:
-    """Decode escape notations layer by layer; fail closed if layers never settle."""
+    """Decode escape notations layer by layer; fail closed if layers never settle.
+
+    Each notation is decoded independently and leniently, so a malformed sequence
+    (for example `%ff`) cannot stop the others from being decoded.
+    """
 
     def repl(match: re.Match[str]) -> str:
-        digits = next(group for group in match.groups() if group is not None)
+        if match.group(5) is not None:
+            return "/"
+        digits = next(group for group in match.groups()[:4] if group is not None)
         code = int(digits, 16)
         if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
             return match.group(0)
@@ -128,7 +143,9 @@ def decode_escapes(text: str) -> str:
     current = text
     for _ in range(MAX_ESCAPE_LAYERS):
         step = ESCAPE_SEQUENCE.sub(repl, current)
-        step = html.unescape(urllib.parse.unquote(step, errors="strict") if "%" in step else step)
+        if "%" in step:
+            step = urllib.parse.unquote(step, errors="replace")
+        step = html.unescape(step)
         if step == current:
             return current
         current = step
@@ -143,17 +160,15 @@ def comparison_views(text: str) -> list[str]:
         if candidate not in views:
             views.append(candidate)
 
-    try:
-        unescaped = decode_escapes(text)
-    except UnicodeDecodeError:
-        unescaped = text
+    unescaped = decode_escapes(text) if ("\\" in text or "%" in text or "&" in text) else text
     for base in (text, unescaped):
         add(base)
         stripped = strip_invisible(base)
         add(stripped)
-        add(unicodedata.normalize("NFKC", base))
-        add(unicodedata.normalize("NFKC", stripped))
-        add(strip_invisible(unicodedata.normalize("NFKD", base)))
+        if not base.isascii():
+            add(unicodedata.normalize("NFKC", base))
+            add(unicodedata.normalize("NFKC", stripped))
+            add(strip_invisible(unicodedata.normalize("NFKD", base)))
     return views
 
 
@@ -161,17 +176,29 @@ def text_matches(pattern: re.Pattern[str], text: str) -> bool:
     return any(pattern.search(view) for view in comparison_views(text))
 
 
-def parse_json_documents(name: str, text: str) -> list[object] | None:
-    def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        seen: set[str] = set()
-        out: dict[str, object] = {}
-        for k, v in pairs:
-            if k in seen:
-                raise ValueError(f"Duplicate JSON object key: {k!r}")
-            seen.add(k)
-            out[k] = v
-        return out
+class DuplicateJSONKey(Exception):
+    pass
 
+
+def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject objects that repeat a key: a parser keeps one value and hides the others."""
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise DuplicateJSONKey(k)
+        out[k] = v
+    return out
+
+
+class AllPairs(list):
+    """Every (key, value) pair of a JSON object, including pairs a later duplicate key would hide."""
+
+
+def keep_all_pairs(pairs: list[tuple[str, object]]) -> AllPairs:
+    return AllPairs(pairs)
+
+
+def parse_json_documents(name: str, text: str) -> list[object] | None:
     suffix = Path(name).suffix.lower()
     stripped = text.strip()
     if not stripped:
@@ -181,6 +208,8 @@ def parse_json_documents(name: str, text: str) -> list[object] | None:
 
     try:
         return [json.loads(stripped, object_pairs_hook=no_duplicate_keys)]
+    except DuplicateJSONKey as exc:
+        raise ValueError("Duplicate JSON object key") from exc
     except RecursionError as exc:
         raise ValueError("JSON nests too deeply to inspect") from exc
     except (json.JSONDecodeError, ValueError):
@@ -193,6 +222,8 @@ def parse_json_documents(name: str, text: str) -> list[object] | None:
             for line in lines:
                 documents.append(json.loads(line, object_pairs_hook=no_duplicate_keys))
             return documents
+        except DuplicateJSONKey as exc:
+            raise ValueError("Duplicate JSON object key") from exc
         except RecursionError as exc:
             raise ValueError("JSON nests too deeply to inspect") from exc
         except (json.JSONDecodeError, ValueError):
@@ -246,10 +277,11 @@ def encode_supported_text(text: str, encoding: str) -> bytes:
 def base64_candidates(text: str) -> list[tuple[str, bool]]:
     """Return (token, primary) pairs worth decoding.
 
-    Primary tokens are whole runs and re-joined wrapped blocks. Derived tokens
-    (suffixes after a separator, shifted alignments) recover a payload whose
-    start was absorbed into neighbouring text; they are searched but, being
-    guesses, never trigger the fail-closed "cannot inspect" rule.
+    Primary tokens are whole runs and blocks wrapped at a uniform width, as an
+    encoder produces. Derived tokens (suffixes after a separator, shifted
+    alignments, chunks re-joined across irregular line breaks or spaces) recover
+    a payload hidden in neighbouring text; they are searched but, being guesses,
+    never trigger the fail-closed "cannot inspect" rule.
     """
     found: list[tuple[str, bool]] = []
     seen: set[str] = set()
@@ -259,11 +291,8 @@ def base64_candidates(text: str) -> list[tuple[str, bool]]:
             seen.add(token)
             found.append((token, primary))
 
-    for match in BASE64_WRAPPED.finditer(text):
-        add(re.sub(r"\s+", "", match.group(0)), True)
-    for match in BASE64_RUN.finditer(text):
-        run = match.group(0)
-        add(run, True)
+    def add_with_variants(run: str, primary: bool) -> None:
+        add(run, primary)
         # A run can absorb a non-base64 prefix that ends in '/', '-' or '_' (URL
         # paths, flag names); every suffix after such a separator is a candidate.
         cuts = [i + 1 for i, ch in enumerate(run) if ch in "/-_"][:16]
@@ -272,7 +301,43 @@ def base64_candidates(text: str) -> list[tuple[str, bool]]:
         body = run.rstrip("=")
         for offset in (1, 2, 3):
             add(body[offset:], False)
+
+    block: list[str] = []
+
+    def flush_block() -> None:
+        if len(block) >= 2:
+            width = len(block[0])
+            uniform = width >= 16 and all(len(line) == width for line in block[:-1]) and len(block[-1]) <= width
+            add_with_variants("".join(block), uniform)
+        block.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if BASE64_LINE.fullmatch(stripped):
+            block.append(stripped)
+            if stripped.endswith("="):
+                flush_block()
+        else:
+            flush_block()
+    flush_block()
+
+    for match in BASE64_SPACED.finditer(text):
+        add_with_variants(re.sub(r"\s+", "", match.group(0)), False)
+    for match in BASE64_RUN.finditer(text):
+        add_with_variants(match.group(0), True)
     return found
+
+
+def hex_payloads(text: str) -> list[bytes]:
+    """Decode hexadecimal runs (`73 65 63...`, `73:65:63...`, `736563...`) into bytes."""
+    payloads: list[bytes] = []
+    for match in HEX_RUN.finditer(text):
+        digits = re.sub(r"[ :]", "", match.group(0))
+        if len(digits) % 2:
+            digits = digits[:-1]
+        if len(digits) >= 12:
+            payloads.append(bytes.fromhex(digits))
+    return payloads
 
 
 def decode_base64_token(token: str) -> list[bytes]:
@@ -340,46 +405,69 @@ def looks_like_deliberate_base64(token: str) -> bool:
     return upper >= 0.2 and lower >= 0.2 and digits >= 2
 
 
+def payload_matches(pattern: re.Pattern[str], payload: bytes) -> bool:
+    """Search a decoded payload even when it is not clean text.
+
+    A stray non-UTF-8 byte must not hide an identifier, so the payload is also
+    searched byte-for-byte (as Latin-1), with and without its control bytes;
+    dropping NUL bytes also exposes ASCII text stored as UTF-16.
+    """
+    view = payload.decode("latin-1")
+    return bool(pattern.search(view) or pattern.search(view.translate(BYTE_CONTROL_DELETE)))
+
+
 def encoded_content_contains_scrub(
     pattern: re.Pattern[str], text: str, limits: Limits, depth: int = 0
 ) -> bool:
-    """Return True if a base64 payload in `text` matches; raise if it cannot be inspected."""
+    """Return True if an encoded payload in `text` matches; raise if it cannot be inspected."""
+    work: list[tuple[bytes, bool, bool]] = []
     for token, primary in base64_candidates(text):
         limits.attempts += 1
         if limits.attempts > MAX_DECODE_ATTEMPTS:
             raise UnsupportedContentError("Too many encoded candidates to inspect")
         deliberate = primary and looks_like_deliberate_base64(token)
+        long_primary = primary and len(token.rstrip("=")) >= 16
         for payload in decode_base64_token(token):
-            try:
-                check_opaque(payload)
-            except OpaqueContentError:
-                if primary and len(token.rstrip("=")) >= 16:
-                    raise
+            work.append((payload, deliberate, long_primary))
+    for payload in hex_payloads(text):
+        limits.attempts += 1
+        if limits.attempts > MAX_DECODE_ATTEMPTS:
+            raise UnsupportedContentError("Too many encoded candidates to inspect")
+        work.append((payload, False, False))
+
+    for payload, deliberate, long_primary in work:
+        try:
+            check_opaque(payload)
+        except OpaqueContentError:
+            if long_primary:
+                raise
+            continue
+        if payload_matches(pattern, payload):
+            return True
+        texts = payload_texts(payload)
+        if not texts:
+            if deliberate and not limits.allow_undecodable_base64:
+                raise OpaqueContentError(
+                    "Base64 content decodes to non-text data that cannot be inspected "
+                    "(remove it, or pass --allow-undecodable-base64 to accept the risk)"
+                )
+            continue
+        for decoded in texts:
+            if text_matches(pattern, decoded):
+                return True
+            if json_text_contains_scrub(pattern, decoded, limits, depth + 1):
+                return True
+            if depth + 1 >= MAX_DECODE_DEPTH:
+                # Text that is still encoded after this many layers was nested on purpose.
+                if any(
+                    payload_texts(inner)
+                    for nested, _ in base64_candidates(decoded)
+                    for inner in decode_base64_token(nested)
+                ):
+                    raise UnsupportedContentError("Encoded content nests too deeply to inspect")
                 continue
-            texts = payload_texts(payload)
-            if not texts:
-                if deliberate and not limits.allow_undecodable_base64:
-                    raise OpaqueContentError(
-                        "Base64 content decodes to non-text data that cannot be inspected "
-                        "(remove it, or pass --allow-undecodable-base64 to accept the risk)"
-                    )
-                continue
-            for decoded in texts:
-                if text_matches(pattern, decoded):
-                    return True
-                if json_text_contains_scrub(pattern, decoded, limits, depth + 1):
-                    return True
-                if depth + 1 >= MAX_DECODE_DEPTH:
-                    if deliberate and any(
-                        payload_texts(inner)
-                        for nested, nested_primary in base64_candidates(decoded)
-                        if nested_primary and looks_like_deliberate_base64(nested)
-                        for inner in decode_base64_token(nested)
-                    ):
-                        raise UnsupportedContentError("Base64 nests too deeply to inspect")
-                    continue
-                if encoded_content_contains_scrub(pattern, decoded, limits, depth + 1):
-                    return True
+            if encoded_content_contains_scrub(pattern, decoded, limits, depth + 1):
+                return True
     return False
 
 
@@ -392,6 +480,13 @@ def json_value_contains_scrub(
         if json_text_contains_scrub(pattern, obj, limits, depth + 1):
             return True
         return encoded_content_contains_scrub(pattern, obj, limits)
+    if isinstance(obj, AllPairs):
+        # JSON found inside text or strings: scan every pair, so a repeated key hides nothing.
+        return any(
+            json_value_contains_scrub(pattern, k, limits, depth)
+            or json_value_contains_scrub(pattern, v, limits, depth)
+            for k, v in obj
+        )
     if isinstance(obj, list):
         return any(json_value_contains_scrub(pattern, item, limits, depth) for item in obj)
     if isinstance(obj, dict):
@@ -411,7 +506,7 @@ def json_text_contains_scrub(
     if not stripped or stripped[0] not in '[{"':
         return False
     try:
-        nested = json.loads(stripped)
+        nested = json.loads(stripped, object_pairs_hook=keep_all_pairs)
     except RecursionError as exc:
         raise UnsupportedContentError("JSON nests too deeply to inspect") from exc
     except (json.JSONDecodeError, ValueError):
@@ -423,7 +518,7 @@ def json_text_contains_scrub(
 
 def embedded_json_contains_scrub(pattern: re.Pattern[str], text: str, limits: Limits) -> bool:
     """Scan JSON fragments that follow a prefix (log lines, Markdown code blocks)."""
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=keep_all_pairs)
     index = 0
     while True:
         starts = [pos for pos in (text.find("{", index), text.find("[", index)) if pos != -1]
@@ -469,13 +564,28 @@ def name_problem(pattern: re.Pattern[str], name: str, limits: Limits) -> str | N
     return None
 
 
+def read_private_lines(path: Path, option: str) -> list[str]:
+    """Read a file of confidential values: regular, owned by the caller, closed to others."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise SystemExit(f"Cannot open {option}: {exc.strerror}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"{option} must be a regular file")
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise SystemExit(
+                f"{option} must be owned by you and not readable by group or others (chmod 600)"
+            )
+        lines = [ln.strip() for ln in fh.read().splitlines()]
+    return [ln for ln in lines if ln and not ln.startswith("#")]
+
+
 def load_map_entries(cli_maps: list[str], map_file: Path | None) -> list[tuple[str, str]]:
     raw_entries = list(cli_maps)
     if map_file is not None:
-        for line in map_file.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if s and not s.startswith("#"):
-                raw_entries.append(s)
+        raw_entries += read_private_lines(map_file, "--map-file")
     pairs: list[tuple[str, str]] = []
     for idx, entry in enumerate(raw_entries, start=1):
         src, sep, dst = entry.partition("=>")
@@ -490,21 +600,7 @@ def load_scrub_regex(inline: str | None, regex_file: Path | None) -> re.Pattern[
     if (inline is None) == (regex_file is None):
         raise SystemExit("Supply exactly one of --scrub-regex or --scrub-regex-file")
     if regex_file is not None:
-        try:
-            fd = os.open(regex_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as exc:
-            raise SystemExit(f"Cannot open --scrub-regex-file: {exc.strerror}") from exc
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise SystemExit("--scrub-regex-file must be a regular file")
-            if st.st_uid != os.geteuid() or st.st_mode & 0o077:
-                raise SystemExit(
-                    "--scrub-regex-file must be owned by you and not readable by group or others "
-                    "(chmod 600)"
-                )
-            lines = [ln.strip() for ln in fh.read().splitlines()]
-        patterns = [ln for ln in lines if ln and not ln.startswith("#")]
+        patterns = read_private_lines(regex_file, "--scrub-regex-file")
         if not patterns:
             raise SystemExit("--scrub-regex-file contains no pattern")
         source = "|".join(f"(?:{p})" for p in patterns)
@@ -572,7 +668,10 @@ def scan_tree(
         if any(entry.name.casefold() == ".git" for entry in entries):
             raise SystemExit("Git metadata is not supported; stage with git archive or a fresh export")
         for entry in entries:
-            problem = name_problem(scrub, entry.name, limits)
+            try:
+                problem = name_problem(scrub, entry.name, limits)
+            except UnsupportedContentError as exc:
+                raise SystemExit(f"File or directory name cannot be inspected: {exc}") from exc
             if problem:
                 raise SystemExit(problem)
             if entry.is_symlink():
@@ -706,7 +805,7 @@ def main() -> int:
         help="Owner-only (chmod 600) file with one regex per line; lines are OR-ed together",
     )
     ap.add_argument("--map", action="append", default=[], help="Literal replacement FROM=>TO")
-    ap.add_argument("--map-file", type=Path, default=None, help="File of FROM=>TO lines (avoids shell history)")
+    ap.add_argument("--map-file", type=Path, default=None, help="Owner-only (chmod 600) file of FROM=>TO lines (avoids shell history)")
     ap.add_argument("--dry-run", action="store_true", help="Verify replacements in memory without writing")
     ap.add_argument("--max-file-bytes", type=int, default=DEFAULT_MAX_FILE_BYTES, help="Reject larger files")
     ap.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES, help="Reject larger exports")

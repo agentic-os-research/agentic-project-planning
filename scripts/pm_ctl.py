@@ -388,15 +388,12 @@ def git_env() -> dict[str, str]:
     return env
 
 
-def run_git(repo: str | Path, *args: str, text: bool = True, stdin: bytes | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "--no-pager", *GIT_HARDENING, "-C", str(repo), *args],
-        capture_output=True,
-        text=text,
-        input=stdin,
-        env=git_env(),
-        check=False,
-    )
+def git_argv(repo: str | Path, *args: str) -> list[str]:
+    return ["git", "--no-pager", *GIT_HARDENING, "-C", str(repo), *args]
+
+
+def run_git(repo: str | Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(git_argv(repo, *args), capture_output=True, text=text, env=git_env(), check=False)
 
 
 def resolve_git_common_dir(git_repo: Path) -> str:
@@ -424,10 +421,14 @@ def is_ancestor(repo: str | Path, ancestor: str, descendant: str) -> bool:
 
 
 def inspect_reflog_token(git_repo: str, ref_name: str, token: str) -> tuple[bool, bool]:
-    """Return (reflog_readable, token_present)."""
+    """Return (reflog_has_entries, token_present).
+
+    An empty or missing reflog proves nothing (it may never have existed, or may
+    have been expired), so it is reported as unreadable.
+    """
     marker = f"pm_ctl:merge:{token}"
     res = run_git(git_repo, "log", "-g", "--format=%gs", "--end-of-options", ref_name)
-    if res.returncode != 0:
+    if res.returncode != 0 or not res.stdout:
         return (False, False)
     return (True, any(line.strip() == marker for line in res.stdout.splitlines()))
 
@@ -445,16 +446,25 @@ def ensure_branch_not_checked_out(git_repo: str | Path, branch: str) -> None:
             )
 
 
+EXPORT_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
 def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
-    """Write the committed tree of `sha` into `dest` using plumbing only.
+    """Write the committed tree of `sha` into the empty directory `dest` using plumbing only.
 
     Nothing is checked out: blobs are read with cat-file, so no smudge filter,
     hook, attribute, index flag, ignored file, or replacement object is involved.
+    Every path component is created and opened through a directory handle that
+    refuses symlinks, so a crafted tree (one name used for both a symlink and a
+    directory, or names that collide on a case-insensitive filesystem) cannot
+    make the export write outside `dest`.
     """
     listing = run_git(repo, "ls-tree", "-r", "-z", "--full-tree", sha, text=False)
     if listing.returncode != 0:
         die(f"Cannot list tree of {sha} in {repo}")
-    entries: list[tuple[str, str, str]] = []
+    entries: list[tuple[str, str, tuple[str, ...]]] = []
+    files: set[tuple[str, ...]] = set()
+    directories: set[tuple[str, ...]] = set()
     for raw in listing.stdout.split(b"\0"):
         if not raw:
             continue
@@ -464,35 +474,84 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
             rel = raw_path.decode("utf-8")
         except UnicodeDecodeError:
             die("Commit contains a path that is not valid UTF-8; isolated verification is unsupported")
-        parts = rel.split("/")
+        parts = tuple(rel.split("/"))
         if rel.startswith("/") or any(p in ("", ".", "..") or p.casefold() == ".git" for p in parts):
             die(f"Commit contains an unsafe path: {safe_text(rel)}")
-        if kind != "blob":
+        if kind != "blob" or not OID_RE.match(oid):
             die(f"Commit contains a submodule or non-blob entry ({safe_text(rel)}); use `verify --in-place` instead")
-        entries.append((mode, oid, rel))
-    batch = run_git(repo, "cat-file", "--batch", text=False, stdin="".join(f"{oid}\n" for _, oid, _ in entries).encode())
-    if batch.returncode != 0:
-        die(f"Cannot read objects of {sha} in {repo}")
-    data = batch.stdout
-    pos = 0
-    for mode, oid, rel in entries:
-        end = data.index(b"\n", pos)
-        header = data[pos:end].decode("ascii").split()
-        if len(header) != 3 or header[0] != oid or header[1] != "blob":
-            die(f"Unexpected object while exporting {safe_text(rel)}")
-        size = int(header[2])
-        content = data[end + 1 : end + 1 + size]
-        pos = end + 1 + size + 1
-        target = dest / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "120000":
-            os.symlink(content.decode("utf-8", errors="surrogateescape"), target)
-        elif mode in ("100644", "100755"):
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if mode == "100755" else 0o644)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(content)
-        else:
+        if mode not in ("100644", "100755", "120000"):
             die(f"Unsupported file mode {mode} for {safe_text(rel)}")
+        if parts in files:
+            die(f"Commit lists the path {safe_text(rel)} twice")
+        files.add(parts)
+        directories.update(parts[:i] for i in range(1, len(parts)))
+        entries.append((mode, oid, parts))
+    clash = files & directories
+    if clash:
+        die(f"Commit uses {safe_text('/'.join(sorted(clash)[0]))} as both a file and a directory")
+
+    oid_list = dest.parent / "export-oids.txt"
+    oid_list.write_text("".join(f"{oid}\n" for _, oid, _ in entries), encoding="ascii")
+    root_fd = os.open(dest, EXPORT_DIR_FLAGS)
+    try:
+        with open(oid_list, "rb") as oid_input:
+            proc = subprocess.Popen(
+                git_argv(repo, "cat-file", "--batch"), stdin=oid_input, stdout=subprocess.PIPE, env=git_env()
+            )
+        try:
+            assert proc.stdout is not None
+            for mode, oid, parts in entries:
+                rel = "/".join(parts)
+                header = proc.stdout.readline().decode("ascii", errors="replace").split()
+                if len(header) != 3 or header[0] != oid or header[1] != "blob" or not header[2].isdigit():
+                    die(f"Unexpected object while exporting {safe_text(rel)}")
+                size = int(header[2])
+                dir_fd = os.dup(root_fd)
+                try:
+                    for part in parts[:-1]:
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir(part, 0o700, dir_fd=dir_fd)
+                        try:
+                            next_fd = os.open(part, EXPORT_DIR_FLAGS, dir_fd=dir_fd)
+                        except OSError:
+                            die(f"Commit places {safe_text(rel)} under a name that is not a plain directory")
+                        os.close(dir_fd)
+                        dir_fd = next_fd
+                    try:
+                        if mode == "120000":
+                            target = proc.stdout.read(size)
+                            if len(target) != size:
+                                die(f"Truncated object while exporting {safe_text(rel)}")
+                            os.symlink(os.fsdecode(target), parts[-1], dir_fd=dir_fd)
+                        else:
+                            fd = os.open(
+                                parts[-1],
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                0o755 if mode == "100755" else 0o644,
+                                dir_fd=dir_fd,
+                            )
+                            with os.fdopen(fd, "wb") as fh:
+                                remaining = size
+                                while remaining > 0:
+                                    chunk = proc.stdout.read(min(remaining, 1 << 20))
+                                    if not chunk:
+                                        die(f"Truncated object while exporting {safe_text(rel)}")
+                                    fh.write(chunk)
+                                    remaining -= len(chunk)
+                    except FileExistsError:
+                        die(f"Commit contains colliding paths at {safe_text(rel)}")
+                finally:
+                    os.close(dir_fd)
+                if proc.stdout.read(1) != b"\n":
+                    die(f"Unexpected object framing while exporting {safe_text(rel)}")
+        finally:
+            proc.stdout.close()
+            if proc.wait() != 0:
+                die(f"Cannot read objects of {sha} in {repo}")
+    finally:
+        os.close(root_fd)
+        with contextlib.suppress(FileNotFoundError):
+            oid_list.unlink()
 
 
 def verify_git_worktree(workdir: Path, expected_sha: str) -> None:
@@ -580,6 +639,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     old.row_factory = sqlite3.Row
     old.execute("PRAGMA trusted_schema = OFF;")
     conn = None
+    created = False
     try:
         old_version = old.execute("PRAGMA user_version").fetchone()[0]
         if old_version >= SCHEMA_VERSION:
@@ -590,6 +650,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             die(f"{old_path} is not a PM ledger (missing tables: {absent})")
 
         conn = create_ledger(args.db, args.schema)
+        created = True
         script = args.schema.read_text(encoding="utf-8")
         conn.execute("PRAGMA foreign_keys = OFF;")
         with write_txn(conn):
@@ -670,7 +731,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     except BaseException:
         if conn is not None:
             conn.close()
-        remove_ledger_files(args.db)
+        # Remove only what this command created; a pre-existing --db is never touched.
+        if created:
+            remove_ledger_files(args.db)
         raise
     finally:
         old.close()
@@ -1190,12 +1253,16 @@ def merge_task(
                 seq = conn.execute("SELECT merge_seq FROM tasks WHERE id = ?", (args.task_id,)).fetchone()[0]
                 emit_audit(conn, "task_merged_recovered", {"task_id": args.task_id, "commit_sha": args.sha, "merge_seq": seq})
                 return {"task_id": args.task_id, "merge_seq": seq, "recovered": True}
-            if not reflog_ok:
+            if cur_tip == intent["old_sha"]:
+                pending = (tok, "interrupted merge never moved the target ref (branch still at its recorded start)")
+            elif reflog_ok:
+                pending = (tok, "interrupted merge never moved the target ref (token absent from reflog)")
+            else:
                 die(
-                    f"Cannot prove whether the interrupted merge moved {ref_name} (reflog unreadable); "
-                    "inspect the repository, then use `merge-release --assert-unapplied` if the ref never moved"
+                    f"Cannot prove whether the interrupted merge moved {ref_name} (the branch moved and its reflog "
+                    "is empty or unreadable); inspect the repository, then use `merge-release --assert-unapplied` "
+                    "if this merge never advanced it"
                 )
-            pending = (tok, "interrupted merge never moved the target ref (token absent from reflog)")
 
     if pending is not None:
         # Proven unapplied: release in its own transaction so a later rejection cannot undo the cleanup.
@@ -1259,6 +1326,7 @@ def merge_task(
 
     # Txn 2: hold the writer lock across revalidation AND the reflog-tagged compare-and-swap.
     cas_attempted = False
+    cas_refused = False
     conn.execute("BEGIN IMMEDIATE;")
     try:
         now_lock = utc_now()
@@ -1281,6 +1349,7 @@ def merge_task(
             "--end-of-options", ref_name, args.sha, old_sha,
         )
         if adv.returncode != 0:
+            cas_refused = True
             die(f"Compare-and-swap update-ref failed on {ref_name}: the branch moved; rebase, re-verify, and retry")
         conn.execute("COMMIT;")
     except BaseException:
@@ -1288,12 +1357,10 @@ def merge_task(
             conn.execute("ROLLBACK;")
         if not cas_attempted:
             release_intent(conn, args.task_id, intent_token, "merge rejected before the ref update was attempted")
-        else:
-            # Release only on proof that our tagged update never happened; otherwise the next
-            # `merge` settles it from the reflog.
-            rl_ok, rl_has = inspect_reflog_token(repo_str, ref_name, intent_token)
-            if rl_ok and not rl_has:
-                release_intent(conn, args.task_id, intent_token, "compare-and-swap failed; target ref was not moved by this intent")
+        elif cas_refused:
+            release_intent(conn, args.task_id, intent_token, "compare-and-swap refused; target ref was not moved by this intent")
+        # Otherwise the update may have happened (interrupted, or the commit failed after it):
+        # keep the reservation so the next `merge` settles or releases it from the evidence.
         raise
     return {"task_id": args.task_id, "merge_seq": seq}
 
@@ -1312,7 +1379,9 @@ def cmd_merge_release(args: argparse.Namespace) -> int:
         reflog_ok, has_token = inspect_reflog_token(intent["git_repo"], ref_name, tok)
         if int(intent["ref_applied"]) == 1 or has_token:
             die(f"This intent already moved {ref_name}; re-run `merge` with the same arguments to settle it")
-        if not reflog_ok:
+        if read_ref(intent["git_repo"], ref_name) == intent["old_sha"]:
+            reason = "operator release; branch still at its recorded start"
+        elif not reflog_ok:
             if not args.assert_unapplied:
                 die(
                     f"Cannot read the reflog of {ref_name} to prove the ref never moved; inspect the repository and, "

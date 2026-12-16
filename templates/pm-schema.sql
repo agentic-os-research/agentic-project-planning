@@ -738,14 +738,16 @@ BEGIN
           )
       );
 
-    -- The auditor must be independent of the implementation work it audits.
-    SELECT RAISE(ABORT, 'SELF_DRIFT_AUDIT_FORBIDDEN: DRIFT_SCOPE_AUDIT reviewer model and family must differ from the authors of the audited merges')
+    -- The auditor must be independent of the work the drift gate governs: every
+    -- bounded-implementation or mechanical merge, and every remediation merge of
+    -- any tier, since the last passing audit.
+    SELECT RAISE(ABORT, 'SELF_DRIFT_AUDIT_FORBIDDEN: DRIFT_SCOPE_AUDIT reviewer model and family must differ from the authors of the audited implementation and remediation merges')
     WHERE NEW.review_type = 'DRIFT_SCOPE_AUDIT'
       AND EXISTS (
           SELECT 1 FROM tasks m
           JOIN task_contributors c ON c.task_id = m.id
           WHERE m.status = 'MERGED'
-            AND m.assigned_tier IN ('TIER_BOUNDED_IMPL', 'TIER_MECHANICAL')
+            AND (m.assigned_tier IN ('TIER_BOUNDED_IMPL', 'TIER_MECHANICAL') OR m.remediates_review_id IS NOT NULL)
             AND m.merge_seq > (SELECT audited_through_merge_seq FROM governance_state WHERE id = 1)
             AND m.merge_seq <= NEW.covered_through_merge_seq
             AND (
@@ -757,9 +759,9 @@ BEGIN
             )
       );
 
-    -- A failed audit is a veto: a passing audit clears it only once newer work
-    -- (the remediation) has merged and is covered by that passing audit.
-    SELECT RAISE(ABORT, 'DRIFT_VETO_UNRESOLVED: a failed DRIFT_SCOPE_AUDIT already covers this merge; merge remediation and audit the new tip')
+    -- A failed audit is a veto: a passing audit clears it only once a task linked to
+    -- that audit as its remediation has merged afterwards and is covered by the pass.
+    SELECT RAISE(ABORT, 'DRIFT_VETO_UNRESOLVED: an outstanding failed DRIFT_SCOPE_AUDIT has no merged remediation; merge its remediation and audit the new tip')
     WHERE NEW.review_type = 'DRIFT_SCOPE_AUDIT'
       AND NEW.verdict IN ('PASS', 'PASS_WITH_MINOR_NOTES')
       AND EXISTS (
@@ -768,7 +770,13 @@ BEGIN
           WHERE rf.review_type = 'DRIFT_SCOPE_AUDIT'
             AND rf.verdict = 'CHANGES_REQUIRED'
             AND rf.covered_through_merge_seq > g.audited_through_merge_seq
-            AND rf.covered_through_merge_seq >= NEW.covered_through_merge_seq
+            AND NOT EXISTS (
+                SELECT 1 FROM tasks fix
+                WHERE fix.remediates_review_id = rf.id
+                  AND fix.status = 'MERGED'
+                  AND fix.merge_seq > rf.covered_through_merge_seq
+                  AND fix.merge_seq <= NEW.covered_through_merge_seq
+            )
       );
 END;
 
@@ -894,13 +902,12 @@ BEGIN
           )
     );
 
-    -- An outstanding failed drift audit blocks ordinary implementation merges; only
+    -- An outstanding failed drift audit blocks every other merge, whatever its tier; only
     -- tasks remediating an outstanding failed audit may merge until a newer audit passes.
     SELECT RAISE(ABORT, 'DRIFT_VETO_OUTSTANDING: a failed DRIFT_SCOPE_AUDIT is unresolved; only its remediation tasks may merge')
     WHERE NOT EXISTS (
         SELECT 1 FROM merge_intents mi WHERE mi.task_id = NEW.id AND mi.new_sha = NEW.commit_sha AND mi.settled = 0 AND mi.ref_applied = 1
     )
-      AND NEW.assigned_tier IN ('TIER_BOUNDED_IMPL', 'TIER_MECHANICAL')
       AND EXISTS (
           SELECT 1 FROM reviews rf
           JOIN governance_state g ON g.id = 1

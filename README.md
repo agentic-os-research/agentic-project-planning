@@ -44,17 +44,17 @@ five repeatable places:
   commit. A merge needs a passing diff review from a model and family that never
   authored the task, and any rejection of the current attempt blocks it. Three
   failures lock a task as `ESCALATED` until a resolution is recorded. A failed
-  drift audit blocks further implementation merges until bounded remediation
-  lands and a newer audit passes. The next milestone opens only on a
+  drift audit blocks every other merge until bounded remediation lands and a
+  newer audit passes. The next milestone opens only on a
   `CONTINUE` decision recorded after the previous one is `COMPLETED`.
 - **Deterministic Identifier Redactor (`scripts/redact_identifiers.py`)**:
   Replaces confidential or non-public model/environment identifiers with stable
   `Unlisted-1..N` aliases in staged text exports, then refuses to write if the
   scrub pattern still matches the text, a normalized or unescaped form of it,
-  JSON values, or base64 payloads. It rejects what it cannot inspect: Git
-  metadata, symlinks, special or oversized files, binary content, invisible
-  characters, and unreadable encodings. Encoding detection is heuristic; see
-  the limitations below.
+  JSON values, or base64 and hexadecimal payloads. It rejects what it cannot
+  inspect: Git metadata, symlinks, special or oversized files, binary content,
+  invisible characters, and unreadable encodings. Encoding detection is
+  heuristic; see the limitations below.
 
 ## Repository Map
 
@@ -136,11 +136,11 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   --in-place` and verification without `--require-git` do not bind the check to
   committed bytes; the mode used is stored with the task.
 - **Redactor Limits**: The redactor finds identifiers in plain, escaped,
-  normalized, JSON, and base64 forms. It cannot recognise every encoding
-  (encryption, compression, custom alphabets), so a clean result means no known
-  form was found. Run it on a private copy that nothing else writes to, and
-  pass confidential patterns with `--scrub-regex-file` rather than on the
-  command line.
+  normalized, JSON, base64, and hexadecimal forms. It cannot recognise every
+  encoding (encryption, compression, custom alphabets), so a clean result means
+  no known form was found. Run it on a private copy that nothing else writes
+  to, and pass confidential values in owner-only files (`--scrub-regex-file`,
+  `--map-file`, both `chmod 600`) rather than on the command line.
 - **License**: Copyright (C) 2026 James Morris. Licensed under the
   [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
   Commits up to and including `8685bdd` were released under the MIT License.

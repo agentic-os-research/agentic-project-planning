@@ -727,21 +727,24 @@ def main() -> int:
     if not math.isfinite(args.cost_scale) or args.cost_scale <= 0:
         raise SystemExit("--cost-scale must be finite and positive")
 
-    if args.demo:
-        raw = build_demo_records()
-    elif args.csv:
-        raw = load_csv(args.csv, args.cost_scale)
-    elif args.jsonl:
-        raw = load_jsonl(args.jsonl, args.cost_scale)
-    else:
-        raw = load_sqlite(args)
+    try:
+        if args.demo:
+            raw = build_demo_records()
+        elif args.csv:
+            raw = load_csv(args.csv, args.cost_scale)
+        elif args.jsonl:
+            raw = load_jsonl(args.jsonl, args.cost_scale)
+        else:
+            raw = load_sqlite(args)
 
-    summaries, mode, alias_map = aggregate(raw, args.input_accounting, args.anonymize)
-    projection = (
-        compute_plan_projection(args.plan_spec, summaries, alias_map, args.allow_unpriced)
-        if args.plan_spec
-        else None
-    )
+        summaries, mode, alias_map = aggregate(raw, args.input_accounting, args.anonymize)
+        projection = (
+            compute_plan_projection(args.plan_spec, summaries, alias_map, args.allow_unpriced)
+            if args.plan_spec
+            else None
+        )
+    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
+        raise SystemExit(f"error: {exc}") from exc
     report = build_report_dict(summaries, mode, projection)
 
     if args.json:

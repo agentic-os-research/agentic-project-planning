@@ -169,16 +169,18 @@ directory no other user can write; `pm_ctl.py` refuses anything else:
      `pm_ctl.py governance-set --allow-record-only-verify 1`; each
      `verify --record-only` then needs `--evidence` naming the external result.
    - A `DRIFT_SCOPE_AUDIT` must cover the latest merge and come from a model and
-     family that authored none of the audited merges. If it returns
-     `CHANGES_REQUIRED`, ordinary implementation merges stop: link at most
-     three remediation tasks via `remediates_review_id`, merge them, and record
-     a passing audit of the new tip to clear the veto.
+     family that authored none of the bounded-implementation, mechanical, or
+     remediation merges it covers. If it returns `CHANGES_REQUIRED`, every
+     other merge stops: link at most three remediation tasks via
+     `remediates_review_id`, merge at least one, and record a passing audit of
+     the new tip to clear the veto.
 3. **Confidential Identifiers & External-Action Gates**:
    - Disable push URLs on upstream sub-checkouts (`git remote set-url --push origin DISABLED`).
    - Keep confidential or non-public model/environment identifiers strictly out
      of public trees; run `scripts/redact_identifiers.py` (`Unlisted-1..N`
      aliases, or per-export salts when cross-export unlinkability is required)
-     on staged text exports before sharing. Build the staging directory with
+     on staged text exports before sharing, passing the pattern and mappings in
+     owner-only files (`--scrub-regex-file`, `--map-file`). Build the staging directory with
      `git archive` or a fresh non-repository copy: the redactor rejects `.git`,
      symlinks, binary/opaque content, and unsupported text encodings.
    - Require explicit per-action human consent for any `git push`, repository
