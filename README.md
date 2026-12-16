@@ -61,6 +61,9 @@ five repeatable places:
 - [SKILL.md](SKILL.md) — Drop-in 8-phase workflow skill (Ceremony Sizing ->
   Source Discovery -> Human Scoping -> Telemetry Calibration -> Offload Split ->
   PM Scaffolding -> Pre-M0 Review Gate -> Execution & Checkpoint Steering).
+- [.github/skills/repo-security-review/SKILL.md](.github/skills/repo-security-review/SKILL.md)
+  — Reusable final repository security review, remediation, policy, and
+  publication-gate workflow.
 - [GUIDE.md](GUIDE.md) — Engineering handbook covering prompt-cache crossover
   math, run-length stratification, efficacy vs. efficiency metrics, and merge
   protocols.
@@ -178,3 +181,7 @@ claude-opus-5.5 security review found the repository-configured hook bypass
 fixed here; Unlisted-1 implemented the guard, regression coverage, and release
 policies in GitHub Copilot CLI. James Morris reviewed the remediation branch
 and approved it for push on 2026-12-15.
+
+The reusable `repo-security-review` skill was extracted from that release
+workflow by Unlisted-1 in GitHub Copilot CLI. Human review of the extracted
+skill: pending.
