@@ -32,6 +32,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -40,6 +41,7 @@ import tempfile
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 SCHEMA_VERSION = 2
 APPLICATION_ID = 1347240780
@@ -51,7 +53,7 @@ BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
 GIT_BOUND_MODES = ("EXECUTED_ISOLATED", "EXECUTED_IN_PLACE", "RECORD_ONLY", "LEGACY")
 
 
-def die(message: str) -> "NoReturn":  # noqa: F821
+def die(message: str) -> NoReturn:
     raise SystemExit(message)
 
 
@@ -624,7 +626,7 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
         entries.append((mode, oid, parts))
     clash = files & directories
     if clash:
-        die(f"Commit uses {safe_text('/'.join(sorted(clash)[0]))} as both a file and a directory")
+        die(f"Commit uses {safe_text('/'.join(min(clash)))} as both a file and a directory")
 
     oid_list = dest.parent / "export-oids.txt"
     oid_list.write_text("".join(f"{oid}\n" for _, oid, _ in entries), encoding="ascii")
@@ -1972,7 +1974,15 @@ def flush_audit(args: argparse.Namespace, strict: bool) -> int:
     return 1 if strict else 0
 
 
+def terminate(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
+    # Unwind on termination like on Ctrl-C, so an interrupted verification returns the
+    # task to IN_PROGRESS and temporary directories are removed.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, terminate)
     args = build_parser().parse_args()
     args.schema = getattr(args, "init_schema", None) or args.schema or DEFAULT_SCHEMA
     args.db = Path(os.path.abspath(args.db))

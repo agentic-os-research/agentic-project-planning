@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -155,6 +156,19 @@ class TelemetryCalibratorTests(unittest.TestCase):
                 self.assertEqual(res.returncode == 0, accepted, f"runs={runs!r}: {res.stderr[-200:]}")
             self.assertEqual(json.loads(res.stdout)["plan_projection"]["total_base_credits"], 30.0)
 
+            # A mistyped SQLite column is an error, not a column of string constants.
+            store = Path(td) / "usage.sqlite"
+            conn = sqlite3.connect(store)
+            conn.execute("CREATE TABLE usage_events (model TEXT, input_tokens INT, cache_read_tokens INT, cache_write_tokens INT, output_tokens INT, credits REAL)")
+            conn.execute("INSERT INTO usage_events VALUES ('m', 100, 0, 0, 10, 2.0)")
+            conn.commit()
+            conn.close()
+            good = subprocess.run([sys.executable, str(CALIBRATOR), "--sqlite", str(store), "--json"], capture_output=True, text=True, check=False)
+            self.assertEqual(json.loads(good.stdout)["models"][0]["avg_credits_per_call"], 2.0)
+            bad = subprocess.run([sys.executable, str(CALIBRATOR), "--sqlite", str(store), "--col-model", "modle", "--json"], capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("modle", bad.stderr)
+
 
 def oid(n: int) -> str:
     """A syntactically valid full commit ID for ledger-only tests."""
@@ -166,6 +180,9 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.db = Path(self.td.name) / "state" / "pm.sqlite"
         self.audit = Path(self.td.name) / "state" / "audit.jsonl"
+        # The controller's temporary files stay inside this test's directory.
+        self.tmp = Path(self.td.name) / "tmp"
+        self.tmp.mkdir()
         self._ctl("init")
         self._ctl("add-milestone", "--id", "M0", "--seq", "0", "--title", "Boot", "--status", "ACTIVE", "--min-credits", "100", "--max-credits", "200", "--ceiling", "500", "--summary", "s")
         self._ctl("add-milestone", "--id", "M1", "--seq", "10", "--title", "DescopeMe", "--status", "PLANNED", "--min-credits", "100", "--max-credits", "200", "--summary", "s")
@@ -181,7 +198,7 @@ class PmControllerLifecycleTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            env=env,
+            env=dict(env or os.environ, TMPDIR=str(self.tmp)),
         )
 
     def _ctl(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -626,6 +643,31 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self._ctl(*self._merge_args("T256", gen, cand), "--git-repo", str(repo), "--ff-branch", "main")
         self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
 
+    def test_terminated_verification_releases_the_task_and_its_scratch_files(self) -> None:
+        repo, _base, _bad, cand = self._repo()
+        started = Path(self.td.name) / "started"
+        self._task("TSLOW", cmd=f"touch {started}; sleep 60")
+        gen = self._claim("TSLOW")
+        proc = subprocess.Popen(
+            [sys.executable, str(PM_CTL), "--db", str(self.db), *self._verify_args("TSLOW", gen, cand), "--workdir", str(repo), "--require-git"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=str(self.tmp)),
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "verification command never started")
+            self.assertEqual(self._sql("SELECT status FROM tasks WHERE id = 'TSLOW'"), [("VERIFYING",)])
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=30), 128 + signal.SIGTERM)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        # The task can be verified again at once, and nothing is left behind.
+        self.assertEqual(self._sql("SELECT status, verified_sha FROM tasks WHERE id = 'TSLOW'"), [("IN_PROGRESS", None)])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
     def test_interrupted_merge_is_settled_from_the_reflog_on_retry(self) -> None:
         repo, _base, _bad, cand = self._repo()
         self._task("TG")
@@ -1047,7 +1089,7 @@ class RedactorTests(unittest.TestCase):
                 root_fd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     limits = module.Limits(1 << 20, 1 << 20, False)
-                    records = module.scan_tree(root_fd, re.compile("secret-eval", re.I), [("secret-eval-v1", "Unlisted-1")], limits)
+                    records = module.scan_tree(root_fd, re.compile("secret-eval", re.IGNORECASE), [("secret-eval-v1", "Unlisted-1")], limits)
                     record = next(r for r in records if r.new_bytes is not None)
 
                     # The file is swapped for another one after it was inspected.

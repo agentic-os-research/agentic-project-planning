@@ -164,4 +164,5 @@ Schema version 2 and the hardened controller, redactor, and calibrator respond
 to a multi-model static security review of commit `150d8f3` run on 2026-12-15
 (three scanning models, two of them unlisted, plus a consolidation pass; 17
 findings). The fixes were written by claude-fable-5.2 in GitHub Copilot CLI and
-reviewed by gemini-4-neon. Human review of these changes: pending.
+reviewed by gemini-4-neon over five rounds; the last round reported no
+remaining defects. Human review of these changes: pending.

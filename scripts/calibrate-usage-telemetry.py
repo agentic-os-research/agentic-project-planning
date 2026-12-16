@@ -296,6 +296,21 @@ def load_sqlite(args: argparse.Namespace) -> list[RawRecord]:
         if args.col_priced_calls
         else f"CASE WHEN {c_cost} IS NOT NULL THEN {calls_expr} ELSE 0 END"
     )
+    # SQLite quietly reads a quoted name that matches no column as a string constant,
+    # so a mistyped column option would otherwise produce plausible but wrong numbers.
+    known = {row[1] for row in conn.execute(f"PRAGMA table_info({tbl})")}
+    if not known:
+        conn.close()
+        raise ValueError(f"Table {args.table!r} not found in {args.sqlite}")
+    wanted = [
+        args.col_model, args.col_input, args.col_cache_read, args.col_cache_write, args.col_output,
+        args.col_credits, args.col_run_id, args.col_calls, args.col_priced_calls, args.col_timestamp,
+    ]
+    missing = sorted({col for col in wanted if col and col not in known})
+    if missing:
+        conn.close()
+        raise ValueError(f"Column(s) {missing} not found in table {args.table!r}")
+
     where_sql = ""
     params: tuple[object, ...] = ()
     if args.since and args.col_timestamp:
