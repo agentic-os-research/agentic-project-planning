@@ -241,7 +241,10 @@ def parse_json_documents(name: str, text: str) -> list[object] | None:
         except (json.JSONDecodeError, ValueError):
             pass
 
-    if suffix in JSON_SUFFIXES or stripped[0] in "[{":
+    # A file named as JSON must be JSON. Anything else that merely starts with a
+    # bracket (TOML and INI sections, bracketed log lines, Markdown links) is
+    # text; its escapes are still decoded and searched by the text checks.
+    if suffix in JSON_SUFFIXES:
         raise ValueError("Invalid JSON or JSONL content")
     return None
 
@@ -454,8 +457,14 @@ def encoded_content_contains_scrub(
     pattern: re.Pattern[str], text: str, limits: Limits, depth: int = 0
 ) -> bool:
     """Return True if an encoded payload in `text` matches; raise if it cannot be inspected."""
-    if payload_matches(pattern, short_payloads(text)):
-        return True
+    # Stand-alone short tokens, followed through as many layers as longer ones.
+    blob = short_payloads(text)
+    for _ in range(MAX_DECODE_DEPTH):
+        if not blob:
+            break
+        if payload_matches(pattern, blob):
+            return True
+        blob = short_payloads(blob.decode("latin-1"))
 
     work: list[tuple[bytes, bool, bool, int]] = []
     for token, primary, group in base64_candidates(text):
@@ -479,7 +488,7 @@ def encoded_content_contains_scrub(
             check_opaque(payload)
         if payload_matches(pattern, payload):
             return True
-        if len(payload) < 6:
+        if len(payload) < 4:
             continue
         texts = payload_texts(payload)
         if not texts:

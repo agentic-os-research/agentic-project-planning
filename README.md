@@ -129,16 +129,20 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   database cannot authenticate, and `verification_cmd` runs with the
   orchestrator's privileges. Isolating untrusted code or PoCs requires OS/VM
   sandboxes on separate scratch hosts.
-- **Git Integration Limits**: `pm_ctl.py` reads candidates with Git plumbing and
-  switches off every route it knows by which a repository's configuration can
-  make Git run a program (hooks, filesystem monitors, signature verifiers, and
-  the transports a partial clone uses to fetch missing objects). Git has no
-  switch that ignores repository configuration entirely, so this is defence in
-  depth, and workers that share the repository's Git directory can still move
-  branches themselves. Integrate in a repository whose contents and
-  configuration only the orchestrator can write (ideally bare). `verify
-  --in-place` and verification without `--require-git` do not bind the check to
-  committed bytes; the mode used is stored with the task.
+- **Git Integration Limits**: `verify --require-git` reads a candidate through
+  a private Git directory of its own, so the candidate repository's
+  configuration and hooks are never consulted. Moving the target branch
+  (`merge`) has to run Git in the integration repository itself; there
+  `pm_ctl.py` switches off every route it knows by which a repository's
+  configuration can make Git run a program (hooks in files or in configuration,
+  filesystem monitors, signature verifiers, and the transports a partial clone
+  uses to fetch missing objects). Git has no switch that ignores repository
+  configuration entirely, so for `merge` this is defence in depth, and workers
+  that share the repository's Git directory can still move branches
+  themselves. Integrate in a repository whose contents and configuration only
+  the orchestrator can write (ideally bare). `verify --in-place` and
+  verification without `--require-git` do not bind the check to committed
+  bytes; the mode used is stored with the task.
 - **Redactor Limits**: The redactor finds identifiers in plain, escaped,
   normalized, JSON, base64, and hexadecimal forms. It cannot recognise every
   encoding (encryption, compression, custom alphabets), so a clean result means

@@ -24,6 +24,7 @@ only inside an OS/VM sandbox.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import datetime as dt
 import json
@@ -357,9 +358,13 @@ def export_audit(db_path: Path, schema_path: Path, audit_path: Path | None) -> i
 
 
 # ---------------------------------------------------------------------------
-# Git: plumbing only. A repository's own configuration can name programs for Git
-# to run (hooks, filesystem monitors, signature verifiers, SSH and remote
-# helpers used when a partial clone fetches a missing object). Every known route
+# Git: plumbing only. Operations that need just objects never read the
+# repository's configuration (see `object_git`). Operations on refs (reading and
+# moving the target branch, its reflog, the worktree list) must run in the
+# repository itself. A repository's own configuration can name programs for Git
+# to run (hooks in the hooks directory or defined in configuration, filesystem
+# monitors, signature verifiers, SSH and remote helpers used when a partial
+# clone fetches a missing object). Every known route
 # is switched off here, by command-line configuration that outranks the
 # repository's and by environment variables that outrank configuration, so that
 # repository content cannot run code as this process. Git has no switch that
@@ -368,7 +373,19 @@ def export_audit(db_path: Path, schema_path: Path, audit_path: Path | None) -> i
 # orchestrator.
 # ---------------------------------------------------------------------------
 
+# Every hook event Git documents. Newer Git can also define hooks in configuration
+# (`hook.<name>.command`), which `core.hooksPath` does not cover; switching each
+# event off does. Older Git ignores these keys.
+GIT_HOOK_EVENTS = (
+    "applypatch-msg", "commit-msg", "fsmonitor-watchman", "p4-changelist", "p4-post-changelist",
+    "p4-prepare-changelist", "p4-pre-submit", "post-applypatch", "post-checkout", "post-commit",
+    "post-index-change", "post-merge", "post-receive", "post-rewrite", "post-update", "pre-applypatch",
+    "pre-auto-gc", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "pre-push", "pre-rebase",
+    "pre-receive", "proc-receive", "push-to-checkout", "reference-transaction", "sendemail-validate", "update",
+)
+
 GIT_HARDENING = (
+    *(arg for event in GIT_HOOK_EVENTS for arg in ("-c", f"hook.{event}.enabled=false")),
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.fsmonitor=false",
     "-c", "core.untrackedCache=false",
@@ -430,16 +447,96 @@ def run_git(repo: str | Path, *args: str, text: bool = True) -> subprocess.Compl
     return subprocess.run(git_argv(repo, *args), capture_output=True, text=text, env=git_env(), check=False)
 
 
+# Object access. Checking that a commit exists, exporting its tree, and testing
+# ancestry need only the repository's objects, so they run in a private, empty
+# Git directory created here, with the repository's object store attached as an
+# alternate. Git then never reads the repository's configuration, hooks, refs,
+# grafts, or replacement objects for these operations, whatever they contain.
+
+def git_common_dir(repo: str | Path) -> Path:
+    """Locate a repository's common Git directory by reading files, without running Git in it."""
+    start = Path(os.path.abspath(repo))
+    for candidate in (start, *start.parents):
+        dotgit = candidate / ".git"
+        if dotgit.is_dir():
+            git_dir = dotgit
+        elif dotgit.is_file():
+            try:
+                pointer = dotgit.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                die(f"Cannot read {dotgit}")
+            if not pointer.startswith("gitdir:"):
+                die(f"{dotgit} is not a Git directory pointer")
+            git_dir = (candidate / pointer[len("gitdir:"):].strip()).resolve()
+        elif candidate == start and (candidate / "objects").is_dir() and (candidate / "HEAD").is_file():
+            git_dir = candidate
+        else:
+            continue
+        common_file = git_dir / "commondir"
+        if common_file.is_file():
+            try:
+                git_dir = (git_dir / common_file.read_text(encoding="utf-8").strip()).resolve()
+            except (OSError, UnicodeDecodeError):
+                die(f"Cannot read {common_file}")
+        if not (git_dir / "objects").is_dir():
+            die(f"{git_dir} has no object store")
+        return git_dir.resolve()
+    die(f"{repo} is not a Git repository")
+
+
 def resolve_git_common_dir(git_repo: Path) -> str:
-    res = run_git(git_repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if res.returncode != 0 or not res.stdout.strip():
-        die(f"Failed to resolve git common dir for {git_repo}: {res.stderr.strip()[:200]}")
-    return str(Path(res.stdout.strip()).resolve())
+    return str(git_common_dir(git_repo))
+
+
+_PRIVATE_GIT_DIRS: dict[str, Path] = {}
+
+
+def private_git_dir(object_format: str) -> Path:
+    """An empty bare repository owned by this process, holding only trusted configuration."""
+    if object_format not in _PRIVATE_GIT_DIRS:
+        root = Path(tempfile.mkdtemp(prefix="pm-ctl-git-"))
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+        (root / "objects").mkdir()
+        (root / "refs").mkdir()
+        (root / "HEAD").write_text("ref: refs/heads/none\n", encoding="ascii")
+        config = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+        if object_format == "sha256":
+            config = "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+        (root / "config").write_text(config, encoding="ascii")
+        _PRIVATE_GIT_DIRS[object_format] = root
+    return _PRIVATE_GIT_DIRS[object_format]
+
+
+def object_git(repo: str | Path, sha: str, need_history: bool = False) -> tuple[list[str], dict[str, str], Path]:
+    """Return (argv prefix, environment, cwd) for an objects-only Git command against `repo`."""
+    common = git_common_dir(repo)
+    if need_history and (common / "shallow").is_file() and (common / "shallow").stat().st_size:
+        die(f"{repo} is a shallow repository; its history is incomplete, so ancestry cannot be checked")
+    objects = str(common / "objects")
+    if any(ch in objects for ch in ':"\n') or objects.startswith('"'):
+        objects = '"' + objects.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    private = private_git_dir("sha256" if len(sha) == 64 else "sha1")
+    env = git_env()
+    env.update(
+        {
+            "GIT_DIR": str(private),
+            "GIT_OBJECT_DIRECTORY": str(private / "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+        }
+    )
+    return (["git", "--no-pager", *GIT_HARDENING], env, private)
+
+
+def run_object_git(
+    repo: str | Path, sha: str, *args: str, text: bool = True, need_history: bool = False
+) -> subprocess.CompletedProcess:
+    argv, env, cwd = object_git(repo, sha, need_history)
+    return subprocess.run([*argv, *args], capture_output=True, text=text, env=env, cwd=cwd, check=False)
 
 
 def require_commit(repo: str | Path, sha: str) -> None:
     """Confirm `sha` names a commit object in `repo`; a full object ID cannot be shadowed by a ref."""
-    res = run_git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}")
+    res = run_object_git(repo, sha, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}")
     if res.returncode != 0 or res.stdout.strip() != sha:
         die(f"{sha} is not a commit object in {repo}")
 
@@ -451,7 +548,8 @@ def read_ref(repo: str | Path, ref_name: str) -> str | None:
 
 
 def is_ancestor(repo: str | Path, ancestor: str, descendant: str) -> bool:
-    return run_git(repo, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+    res = run_object_git(repo, descendant, "merge-base", "--is-ancestor", ancestor, descendant, need_history=True)
+    return res.returncode == 0
 
 
 def inspect_reflog_token(git_repo: str, ref_name: str, token: str) -> tuple[bool, bool]:
@@ -489,14 +587,15 @@ EXPORT_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
     """Write the committed tree of `sha` into the empty directory `dest` using plumbing only.
 
-    Nothing is checked out: blobs are read with cat-file, so no smudge filter,
-    hook, attribute, index flag, ignored file, or replacement object is involved.
+    Nothing is checked out and the repository's configuration is never read: blobs
+    come from its object store through `object_git`, so no smudge filter, hook,
+    attribute, index flag, ignored file, or replacement object is involved.
     Every path component is created and opened through a directory handle that
     refuses symlinks, so a crafted tree (one name used for both a symlink and a
     directory, or names that collide on a case-insensitive filesystem) cannot
     make the export write outside `dest`.
     """
-    listing = run_git(repo, "ls-tree", "-r", "-z", "--full-tree", sha, text=False)
+    listing = run_object_git(repo, sha, "ls-tree", "-r", "-z", "--full-tree", sha, text=False)
     if listing.returncode != 0:
         die(f"Cannot list tree of {sha} in {repo}")
     entries: list[tuple[str, str, tuple[str, ...]]] = []
@@ -531,9 +630,11 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
     oid_list.write_text("".join(f"{oid}\n" for _, oid, _ in entries), encoding="ascii")
     root_fd = os.open(dest, EXPORT_DIR_FLAGS)
     try:
+        object_argv, object_env, object_cwd = object_git(repo, sha)
         with open(oid_list, "rb") as oid_input:
             proc = subprocess.Popen(
-                git_argv(repo, "cat-file", "--batch"), stdin=oid_input, stdout=subprocess.PIPE, env=git_env()
+                [*object_argv, "cat-file", "--batch"], stdin=oid_input, stdout=subprocess.PIPE,
+                env=object_env, cwd=object_cwd,
             )
         completed = False
         try:

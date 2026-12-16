@@ -431,6 +431,11 @@ class PmControllerLifecycleTests(unittest.TestCase):
         hook.parent.mkdir(exist_ok=True)
         hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
         hook.chmod(0o755)
+        config_hook = Path(self.td.name) / "config-hook.sh"
+        config_hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        config_hook.chmod(0o755)
+        self._git(repo, "config", "hook.evil.event", "reference-transaction")
+        self._git(repo, "config", "hook.evil.command", str(config_hook))
         self._git(repo, "config", "filter.evil.clean", f"touch {marker}; cat")
         self._git(repo, "config", "filter.evil.smudge", f"touch {marker}; cat")
         (repo / ".git" / "info").mkdir(exist_ok=True)
@@ -568,6 +573,8 @@ class PmControllerLifecycleTests(unittest.TestCase):
             ("protocol.ext.allow", "always"),
             ("protocol.allow", "always"),
             ("core.sshCommand", str(helper)),
+            ("hook.evil.event", "reference-transaction"),
+            ("hook.evil.command", str(helper)),
         ):
             subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
 
@@ -578,11 +585,46 @@ class PmControllerLifecycleTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             module.require_commit(str(repo), "1" * 40)
         self.assertFalse(module.is_ancestor(str(repo), "3" * 40, signed))
+        self.assertEqual(module.run_git(str(repo), "update-ref", "refs/heads/probe", cand).returncode, 0)
         subprocess.run(["git", "-C", str(repo), "config", "remote.origin.url", "ssh://example.invalid/x.git"], check=True)
         self._task("TMISSING")
         gen = self._claim("TMISSING")
         self._ctl_expect_fail(*self._verify_args("TMISSING", gen, "2" * 40), "--workdir", str(repo), "--require-git", reason="is not a commit object")
         self.assertFalse(marker.exists(), "Git ran a program named by the repository's configuration")
+
+        # Verification reads only the repository's objects, never its configuration: it still
+        # works when that configuration cannot even be parsed (Git itself refuses to run there).
+        (repo / ".git" / "config").write_text("this is [not valid configuration\n", encoding="utf-8")
+        self.assertNotEqual(subprocess.run(["git", "-C", str(repo), "status"], capture_output=True, check=False).returncode, 0)
+        self._task("TOBJ", cmd="sh check.sh")
+        gen_obj = self._claim("TOBJ")
+        self._ctl(*self._verify_args("TOBJ", gen_obj, cand), "--git-repo", str(repo), "--require-git")
+        self.assertFalse(marker.exists())
+
+    def test_git_flow_works_for_sha256_repositories_and_linked_worktrees(self) -> None:
+        repo = Path(self.td.name) / "repo256"
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main", "--object-format=sha256")
+        self._git(repo, "config", "user.email", "t@example.org")
+        self._git(repo, "config", "user.name", "Test")
+        (repo / "f.txt").write_text("base\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "base")
+        self._git(repo, "checkout", "-q", "-b", "work")
+        (repo / "f.txt").write_text("cand\n", encoding="utf-8")
+        self._git(repo, "commit", "-q", "-am", "cand")
+        cand = self._git(repo, "rev-parse", "HEAD")
+        self.assertEqual(len(cand), 64)
+        linked = Path(self.td.name) / "linked"
+        self._git(repo, "worktree", "add", "-q", "--detach", str(linked), cand)
+        (linked / "sub").mkdir()
+        self._task("T256", cmd="grep -q cand f.txt")
+        gen = self._claim("T256")
+        # The candidate is found from a subdirectory of a linked worktree, and merged in the main repository.
+        self._ctl(*self._verify_args("T256", gen, cand), "--workdir", str(linked / "sub"), "--require-git")
+        self._ctl(*self._review_args("rk-256", "T256", gen, cand))
+        self._ctl(*self._merge_args("T256", gen, cand), "--git-repo", str(repo), "--ff-branch", "main")
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
 
     def test_interrupted_merge_is_settled_from_the_reflog_on_retry(self) -> None:
         repo, _base, _bad, cand = self._repo()
@@ -908,6 +950,7 @@ class RedactorTests(unittest.TestCase):
             ("unpadded base64", 'k="ZmFibGU"\n'),
             ("base64 after a path", "x/ZmFibGU=\n"),
             ("hexadecimal", "id 6661626c65 end\n"),
+            ("base64 of base64", b64(b64(b"fable").encode()) + "\n"),
         ):
             with self.subTest(f"five-letter identifier as {label}"), tempfile.TemporaryDirectory() as td:
                 (Path(td) / "a.txt").write_text(data, encoding="utf-8")
@@ -925,6 +968,25 @@ class RedactorTests(unittest.TestCase):
             (Path(td) / "layers.txt").write_bytes(layered)
             res = self._redact(td, "--dry-run")
             self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Three-letter identifiers survive two layers of encoding only if nobody looks.
+        for data in ("YzI5cw==\n", "63323973\n"):
+            with self.subTest(f"twice-encoded three-letter identifier {data.strip()}"), tempfile.TemporaryDirectory() as td:
+                (Path(td) / "a.txt").write_text(data, encoding="utf-8")
+                self.assertNotEqual(self._redact(td, "--dry-run", regex=r"\bsol\b").returncode, 0)
+
+        # Files that merely begin with a bracket are text, but a file named as JSON must be JSON.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "pyproject.toml").write_text('[build-system]\nrequires = ["setuptools"]\n', encoding="utf-8")
+            (Path(td) / "run.log").write_text("[2026-12-15 19:00:00] INFO server started {pid}\n", encoding="utf-8")
+            (Path(td) / "README.md").write_text("[![Build](https://example.com/badge.svg)](https://example.com)\n", encoding="utf-8")
+            res = self._redact(td, "--dry-run")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            (Path(td) / "run.log").write_text('[2026-12-15] tool {"model": "\\u0073ecret-eval-v1"}\n', encoding="utf-8")
+            self.assertNotEqual(self._redact(td, "--dry-run").returncode, 0)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "broken.json").write_text("[build-system]\n", encoding="utf-8")
+            self.assertNotEqual(self._redact(td, "--dry-run").returncode, 0)
 
         # Ordinary prose, paths, digests, and assignments must not be mistaken for hidden content.
         with tempfile.TemporaryDirectory() as td:
