@@ -1150,6 +1150,19 @@ BEGIN
           SELECT 1 FROM tasks t WHERE t.milestone_id = NEW.id AND t.status NOT IN ('MERGED', 'CANCELLED')
       );
 
+    -- A milestone cannot be declared complete while a failed drift audit of its own
+    -- work is unresolved; remediate and pass a newer audit first.
+    SELECT RAISE(ABORT, 'DRIFT_VETO_OUTSTANDING: a failed DRIFT_SCOPE_AUDIT of this milestone is unresolved; remediate before marking it COMPLETED')
+    WHERE NEW.status = 'COMPLETED'
+      AND EXISTS (
+          SELECT 1 FROM reviews rf
+          JOIN governance_state g ON g.id = 1
+          WHERE rf.milestone_id = NEW.id
+            AND rf.review_type = 'DRIFT_SCOPE_AUDIT'
+            AND rf.verdict = 'CHANGES_REQUIRED'
+            AND rf.covered_through_merge_seq > g.audited_through_merge_seq
+      );
+
     -- Work that has started can be descoped only on a recorded RESCOPE decision.
     SELECT RAISE(ABORT, 'DESCOPE_REQUIRES_RESCOPE: descoping a started milestone needs a RESCOPE checkpoint as its latest decision')
     WHERE NEW.status = 'DESCOPED' AND OLD.status != 'PLANNED'

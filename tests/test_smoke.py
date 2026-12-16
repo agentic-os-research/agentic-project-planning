@@ -348,6 +348,14 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self._ctl(*self._merge_args("D1", gen1, oid(11)))
         self.assertEqual(self._sql("SELECT id, drift_exempt FROM tasks WHERE merge_seq IS NOT NULL ORDER BY merge_seq"), [("D0", 0), ("R1", 1), ("D1", 0)])
 
+    def test_milestone_cannot_complete_under_an_unresolved_drift_veto(self) -> None:
+        self._land("D0", oid(30))
+        failed = str(json.loads(self._ctl(*self._drift_args("rk-fail", oid(30), 1, "CHANGES_REQUIRED")).stdout)["review_id"])
+        self._ctl_expect_fail("milestone-status", "--milestone-id", "M0", "--status", "COMPLETED", reason="DRIFT_VETO_OUTSTANDING")
+        self._land("FIX", oid(31), "--remediates-review-id", failed)
+        self._ctl(*self._drift_args("rk-pass", oid(31), 2, "PASS"))
+        self._ctl("milestone-status", "--milestone-id", "M0", "--status", "COMPLETED")
+
     def test_milestone_gates_need_a_fresh_exit_decision_and_closed_milestones_stay_closed(self) -> None:
         self._task("K1")
         gen = self._claim("K1")
@@ -825,6 +833,9 @@ class RedactorTests(unittest.TestCase):
             "base64 nested five deep": ("a.txt", b64(b64(b64(b64(b64(secret + b" ").encode()).encode()).encode()).encode()).encode()),
             "base64 wrapped at twelve characters": ("a.txt", "\n".join(wrapped[i : i + 12] for i in range(0, len(wrapped), 12)).encode()),
             "hexadecimal": ("a.txt", secret.hex().encode()),
+            "hexadecimal nested five deep": ("a.txt", bytes.fromhex(secret.hex()).hex().encode().hex().encode().hex().encode().hex().encode().hex().encode()),
+            "base64 around hexadecimal at the depth bound": ("a.txt", b64(b64(b64(b64(secret.hex().encode()).encode()).encode()).encode()).encode()),
+            "base64 split by an escaped slash": ("a.js", ('var s = "' + b64(b"??>" + secret + b"??>").replace("/", "\\/") + '";\n').encode()),
             "spaced hexadecimal": ("a.txt", " ".join(f"{b:02x}" for b in secret).encode()),
             "base64 file name": (b64(secret).rstrip("=") + ".txt", b"clean\n"),
         }
@@ -844,6 +855,14 @@ class RedactorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "a.txt").write_text(b64(b"secret") + "\n", encoding="utf-8")
             self.assertNotEqual(self._redact(td, "--dry-run", regex="secret").returncode, 0)
+
+        # Large awkward inputs are inspected in linear time: one megabyte-long token, and
+        # thousands of malformed JSON-like fragments after a prefix.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "blob.txt").write_text("abcd1234" * 60000 + "\n", encoding="utf-8")
+            (Path(td) / "noise.log").write_text("x " + "[1,2,3} " * 60000 + "\n", encoding="utf-8")
+            res = self._redact(td, "--dry-run")
+            self.assertEqual(res.returncode, 0, res.stderr)
 
         # Ordinary prose, paths, digests, and assignments must not be mistaken for hidden content.
         with tempfile.TemporaryDirectory() as td:

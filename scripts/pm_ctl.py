@@ -498,6 +498,7 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
             proc = subprocess.Popen(
                 git_argv(repo, "cat-file", "--batch"), stdin=oid_input, stdout=subprocess.PIPE, env=git_env()
             )
+        completed = False
         try:
             assert proc.stdout is not None
             for mode, oid, parts in entries:
@@ -544,9 +545,13 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
                     os.close(dir_fd)
                 if proc.stdout.read(1) != b"\n":
                     die(f"Unexpected object framing while exporting {safe_text(rel)}")
+            completed = True
         finally:
             proc.stdout.close()
-            if proc.wait() != 0:
+            if not completed:
+                # Already failing: stop Git quietly so its exit status cannot replace the real error.
+                proc.kill()
+            if proc.wait() != 0 and completed:
                 die(f"Cannot read objects of {sha} in {repo}")
     finally:
         os.close(root_fd)

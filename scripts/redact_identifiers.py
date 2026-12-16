@@ -6,10 +6,11 @@
 Replaces literal confidential strings (longest match first) in a staged text
 export, then refuses to write anything if a case-insensitive scrub regex still
 matches a file name, the text, or any of these derived views of it: Unicode
-NFKC form, text with invisible characters removed, text with `\\uXXXX`, `\\xXX`,
-percent and HTML-entity escapes decoded (repeatedly, to a fixed bound), JSON
-keys and values, and base64 or hexadecimal payloads (wrapped, nested, UTF-8,
-UTF-16, or mixed with stray bytes).
+NFKC form, text with invisible characters removed, text with string escapes
+(`\\uXXXX`, `\\xXX`, `\\"`, `\\/`), percent and HTML-entity escapes decoded
+(repeatedly, to a fixed bound, wherever they appear), JSON keys and values, and
+base64 or hexadecimal payloads (wrapped, nested, UTF-8, UTF-16, or mixed with
+stray bytes).
 
 Anything that cannot be inspected is rejected rather than reported clean: Git
 metadata, symlinks, special files, oversized files, binary or opaque content,
@@ -67,16 +68,20 @@ REJECTED_CATEGORIES = {"Cf", "Cs", "Co", "Cn"}
 DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_DECODE_DEPTH = 4
-MAX_ESCAPE_LAYERS = 6
+MAX_ESCAPE_LAYERS = 8
 MAX_JSON_NESTING = 8
 MAX_DECODE_ATTEMPTS = 2_000_000
 
 BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
 BASE64_LINE = re.compile(r"[A-Za-z0-9+/_-]{4,}={0,2}")
-BASE64_SPACED = re.compile(r"(?:[A-Za-z0-9+/_-]{4,}[ \t]+){2,}[A-Za-z0-9+/_-]{2,}={0,2}")
 HEX_RUN = re.compile(r"(?:[0-9A-Fa-f]{2}[ :]?){6,}")
+# String escapes of JSON and common languages, decoded wherever they appear in the
+# text: a JSON fragment after a log prefix, a string literal in source code, JSON
+# serialized inside a JSON string (one layer per pass).
 ESCAPE_SEQUENCE = re.compile(
-    r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}|\\(/)"
+    r"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}"
+    r"|\\([\\\"'/])"
 )
 
 
@@ -132,9 +137,12 @@ def decode_escapes(text: str) -> str:
     """
 
     def repl(match: re.Match[str]) -> str:
-        if match.group(5) is not None:
-            return "/"
-        digits = next(group for group in match.groups()[:4] if group is not None)
+        if match.group(7) is not None:
+            return match.group(7)
+        if match.group(1) is not None:
+            high, low = int(match.group(1), 16), int(match.group(2), 16)
+            return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+        digits = next(group for group in match.groups()[2:6] if group is not None)
         code = int(digits, 16)
         if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
             return match.group(0)
@@ -321,8 +329,21 @@ def base64_candidates(text: str) -> list[tuple[str, bool]]:
             flush_block()
     flush_block()
 
-    for match in BASE64_SPACED.finditer(text):
-        add_with_variants(re.sub(r"\s+", "", match.group(0)), False)
+    # Chunks separated by spaces on one line (`c2Vj cmV0 ...`), joined in a single pass.
+    for line in text.splitlines():
+        if " " not in line and "\t" not in line:
+            continue
+        chunks: list[str] = []
+        for word in line.split():
+            if BASE64_LINE.fullmatch(word):
+                chunks.append(word)
+                if not word.endswith("="):
+                    continue
+            if len(chunks) >= 3:
+                add_with_variants("".join(chunks), False)
+            chunks = []
+        if len(chunks) >= 3:
+            add_with_variants("".join(chunks), False)
     for match in BASE64_RUN.finditer(text):
         add_with_variants(match.group(0), True)
     return found
@@ -463,7 +484,7 @@ def encoded_content_contains_scrub(
                     payload_texts(inner)
                     for nested, _ in base64_candidates(decoded)
                     for inner in decode_base64_token(nested)
-                ):
+                ) or any(payload_texts(inner) for inner in hex_payloads(decoded)):
                     raise UnsupportedContentError("Encoded content nests too deeply to inspect")
                 continue
             if encoded_content_contains_scrub(pattern, decoded, limits, depth + 1):
@@ -516,27 +537,6 @@ def json_text_contains_scrub(
     return json_value_contains_scrub(pattern, nested, limits, depth)
 
 
-def embedded_json_contains_scrub(pattern: re.Pattern[str], text: str, limits: Limits) -> bool:
-    """Scan JSON fragments that follow a prefix (log lines, Markdown code blocks)."""
-    decoder = json.JSONDecoder(object_pairs_hook=keep_all_pairs)
-    index = 0
-    while True:
-        starts = [pos for pos in (text.find("{", index), text.find("[", index)) if pos != -1]
-        if not starts:
-            return False
-        start = min(starts)
-        try:
-            fragment, end = decoder.raw_decode(text, start)
-        except RecursionError as exc:
-            raise UnsupportedContentError("JSON nests too deeply to inspect") from exc
-        except (json.JSONDecodeError, ValueError):
-            index = start + 1
-            continue
-        if json_value_contains_scrub(pattern, fragment, limits, 0):
-            return True
-        index = max(end, start + 1)
-
-
 def content_problem(
     pattern: re.Pattern[str], name: str, text: str, limits: Limits
 ) -> tuple[str | None, list[object] | None]:
@@ -546,11 +546,14 @@ def content_problem(
         return ("Scrub regex still matches file content", documents)
     if encoded_content_contains_scrub(pattern, text, limits):
         return ("Scrub regex still matches encoded file content", documents)
-    if documents is not None:
-        if any(json_value_contains_scrub(pattern, doc, limits, 0) for doc in documents):
-            return ("Scrub regex still matches decoded JSON content", documents)
-    elif embedded_json_contains_scrub(pattern, text, limits):
-        return ("Scrub regex still matches an embedded JSON fragment", documents)
+    # An escape such as `\/` can split an encoded run; look again with escapes decoded.
+    unescaped = decode_escapes(text)
+    if unescaped != text and encoded_content_contains_scrub(pattern, unescaped, limits):
+        return ("Scrub regex still matches encoded file content", documents)
+    if documents is not None and any(
+        json_value_contains_scrub(pattern, doc, limits, 0) for doc in documents
+    ):
+        return ("Scrub regex still matches decoded JSON content", documents)
     return (None, documents)
 
 
@@ -705,6 +708,8 @@ def scan_tree(
                 raise SystemExit(f"Unsupported opaque encoded content in staged export: {exc}") from exc
             except UnsupportedContentError as exc:
                 raise SystemExit(f"Content cannot be inspected: {exc}") from exc
+            except RecursionError as exc:
+                raise SystemExit("Content cannot be inspected: structure nests too deeply") from exc
             except ValueError as exc:
                 raise SystemExit(
                     "Redaction broke JSON/JSONL syntax or left invalid JSON content"
