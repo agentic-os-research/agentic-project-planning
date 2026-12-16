@@ -64,6 +64,10 @@ five repeatable places:
 - [GUIDE.md](GUIDE.md) — Engineering handbook covering prompt-cache crossover
   math, run-length stratification, efficacy vs. efficiency metrics, and merge
   protocols.
+- [SECURITY.md](SECURITY.md) — Supported versions, private reporting, and the
+  non-production threat model.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution workflow, validation,
+  licensing, and AI-assistance disclosure.
 - `scripts/calibrate-usage-telemetry.py` — Usage telemetry analyzer &
   plan-bound budget calculator.
 - `scripts/pm_ctl.py` — Reference SQLite state & JSONL audit-log controller.
@@ -78,6 +82,8 @@ five repeatable places:
   edge cases, SQLite triggers, and redaction gates.
 
 ## Quickstart & Worked Example
+
+Requires Python 3.11 or later and Git 2.32 or later.
 
 ### 1. Run the Smoke Suite
 
@@ -132,17 +138,19 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
 - **Git Integration Limits**: `verify --require-git` reads a candidate through
   a private Git directory of its own, so the candidate repository's
   configuration and hooks are never consulted. Moving the target branch
-  (`merge`) has to run Git in the integration repository itself; there
-  `pm_ctl.py` switches off every route it knows by which a repository's
-  configuration can make Git run a program (hooks in files or in configuration,
-  filesystem monitors, signature verifiers, and the transports a partial clone
-  uses to fetch missing objects). Git has no switch that ignores repository
-  configuration entirely, so for `merge` this is defence in depth, and workers
-  that share the repository's Git directory can still move branches
-  themselves. Integrate in a repository whose contents and configuration only
-  the orchestrator can write (ideally bare). `verify --in-place` and
-  verification without `--require-git` do not bind the check to committed
-  bytes; the mode used is stored with the task.
+  (`merge`) has to run Git in the integration repository itself. `pm_ctl.py`
+  refuses any integration repository whose effective configuration defines a
+  `hook.*` key and switches off other known routes by which Git configuration
+  can run a program, including hooks in files, filesystem monitors, signature
+  verifiers, and transports used to fetch missing objects. Git has no switch
+  that ignores repository configuration entirely, and a worker that can write
+  the integration Git directory can race the configuration check or move refs
+  directly. Treat this as defence in depth: use a separate bare integration
+  repository that only the orchestrator can write, does not share a Git
+  directory with worker worktrees, and receives candidates through a
+  hash-checked fetch. `verify --in-place` and verification without
+  `--require-git` do not bind the check to committed bytes; the mode used is
+  stored with the task.
 - **Redactor Limits**: The redactor finds identifiers in plain, escaped,
   normalized, JSON, base64, and hexadecimal forms. It cannot recognise every
   encoding (encryption, compression, custom alphabets), so a clean result means
@@ -157,12 +165,15 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
 
 Written with AI assistance in GitHub Copilot CLI, primarily claude-opus-5.5,
 with independent AI reviews by claude-fable-5.2 and gpt-6.2-astra and an
-AI-assisted security review before release. Human review: James Morris has
-reviewed it.
+AI-assisted security review before release. Human review of the original
+workflow and schema: James Morris has reviewed it.
 
 Schema version 2 and the hardened controller, redactor, and calibrator respond
 to a multi-model static security review of commit `150d8f3` run on 2026-12-15
 (three scanning models, two of them unlisted, plus a consolidation pass; 17
 findings). The fixes were written by claude-fable-5.2 in GitHub Copilot CLI and
 reviewed by gemini-4-neon over five rounds; the last round reported no
-remaining defects. Human review of these changes: pending.
+remaining defects. A final claude-opus-5.5 security review found the
+repository-configured hook bypass fixed here; an unlisted model implemented the
+guard, regression coverage, and release policies in GitHub Copilot CLI. Human
+review of this remediation branch remains pending before v0.1.0.

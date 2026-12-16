@@ -487,6 +487,9 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self._ctl_expect_fail(*git_merge, reason="MISSING_OR_SUPERSEDED_REVIEW")
         self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), base)
         self._ctl(*self._review_args("rk-tg", "TG", gen, cand))
+        self._ctl_expect_fail(*git_merge, reason="defines Git hooks in its own configuration")
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), base)
+        self._git(repo, "config", "--remove-section", "hook.evil")
         self._ctl(*git_merge)
         self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
         self.assertFalse(marker.exists(), "a repository-configured hook or filter ran as the controller")
@@ -565,6 +568,70 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self.assertIn('"merge_intent_released"', self.audit.read_text(encoding="utf-8"))
         self._land("AFTER", oid(40))
 
+    def test_git_merge_refuses_repository_hook_configuration(self) -> None:
+        repo, base, _bad, cand = self._repo()
+        marker = Path(self.td.name) / "configured-hook-ran"
+        helper = Path(self.td.name) / "configured-hook.sh"
+        helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+        helper.chmod(0o755)
+
+        self._task("TCONFIGHOOK", cmd="sh check.sh")
+        gen = self._claim("TCONFIGHOOK")
+        self._ctl(
+            *self._verify_args("TCONFIGHOOK", gen, cand),
+            "--git-repo",
+            str(repo),
+            "--require-git",
+        )
+        self._ctl(*self._review_args("rk-config-hook", "TCONFIGHOOK", gen, cand))
+        git_merge = (
+            *self._merge_args("TCONFIGHOOK", gen, cand),
+            "--git-repo",
+            str(repo),
+            "--ff-branch",
+            "main",
+        )
+
+        layouts = (
+            (
+                "event-name collision",
+                (
+                    ("hook.reference-transaction.command", "true"),
+                    ("hook.x.event", "reference-transaction"),
+                    ("hook.x.command", str(helper)),
+                ),
+            ),
+            (
+                "plain configured hook",
+                (
+                    ("hook.x.event", "reference-transaction"),
+                    ("hook.x.command", str(helper)),
+                ),
+            ),
+            ("inert hook setting", (("hook.jobs", "2"),)),
+        )
+        for label, entries in layouts:
+            with self.subTest(layout=label):
+                for key, value in entries:
+                    self._git(repo, "config", key, value)
+                self._ctl_expect_fail(
+                    *git_merge,
+                    reason="defines Git hooks in its own configuration",
+                )
+                self.assertFalse(marker.exists())
+                self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), base)
+                self.assertEqual(self._sql("SELECT COUNT(*) FROM merge_intents"), [(0,)])
+                self.assertEqual(
+                    self._sql("SELECT status FROM tasks WHERE id = 'TCONFIGHOOK'"),
+                    [("REVIEWING",)],
+                )
+                for key, _value in entries:
+                    self._git(repo, "config", "--unset-all", key)
+
+        self._ctl(*git_merge)
+        self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), cand)
+        self.assertFalse(marker.exists())
+
     def test_git_runs_no_program_named_by_repository_configuration(self) -> None:
         repo, _base, _bad, cand = self._repo()
         marker = Path(self.td.name) / "program-ran"
@@ -602,7 +669,8 @@ class PmControllerLifecycleTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             module.require_commit(str(repo), "1" * 40)
         self.assertFalse(module.is_ancestor(str(repo), "3" * 40, signed))
-        self.assertEqual(module.run_git(str(repo), "update-ref", "refs/heads/probe", cand).returncode, 0)
+        with self.assertRaises(SystemExit):
+            module.ensure_no_repository_hooks(str(repo))
         subprocess.run(["git", "-C", str(repo), "config", "remote.origin.url", "ssh://example.invalid/x.git"], check=True)
         self._task("TMISSING")
         gen = self._claim("TMISSING")

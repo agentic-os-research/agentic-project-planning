@@ -366,18 +366,18 @@ def export_audit(db_path: Path, schema_path: Path, audit_path: Path | None) -> i
 # repository itself. A repository's own configuration can name programs for Git
 # to run (hooks in the hooks directory or defined in configuration, filesystem
 # monitors, signature verifiers, SSH and remote helpers used when a partial
-# clone fetches a missing object). Every known route
-# is switched off here, by command-line configuration that outranks the
-# repository's and by environment variables that outrank configuration, so that
-# repository content cannot run code as this process. Git has no switch that
-# ignores repository configuration altogether, so treat this as defence in depth
-# and keep the integration repository's configuration writable only by the
-# orchestrator.
+# clone fetches a missing object). Command-line configuration and environment
+# variables switch off the routes that Git exposes controls for. Before moving a
+# ref, `merge` also refuses any repository-defined `hook.*` configuration because
+# Git's event switches can be bypassed. Git has no switch that ignores repository
+# configuration altogether, so treat this as defence in depth and keep the
+# integration repository's configuration writable only by the orchestrator.
 # ---------------------------------------------------------------------------
 
-# Every hook event Git documents. Newer Git can also define hooks in configuration
-# (`hook.<name>.command`), which `core.hooksPath` does not cover; switching each
-# event off does. Older Git ignores these keys.
+# Every hook event Git documents. These switches are defence in depth;
+# `ensure_no_repository_hooks` separately refuses configured hooks because Git
+# versions and configuration precedence do not make the switches a security
+# boundary.
 GIT_HOOK_EVENTS = (
     "applypatch-msg", "commit-msg", "fsmonitor-watchman", "p4-changelist", "p4-post-changelist",
     "p4-prepare-changelist", "p4-pre-submit", "post-applypatch", "post-checkout", "post-commit",
@@ -581,6 +581,47 @@ def ensure_branch_not_checked_out(git_repo: str | Path, branch: str) -> None:
                 f"Target branch {branch!r} is currently checked out in a worktree of {git_repo}; "
                 "detach HEAD or use a bare/integration repository before update-ref."
             )
+
+
+def ensure_no_repository_hooks(git_repo: str | Path) -> None:
+    """Refuse effective repository configuration containing any `hook.*` key.
+
+    Git 2.54 has no whole-event hook switch, and later Git can interpret
+    `hook.<event>.enabled` as a per-hook setting. `git_env` removes inherited
+    `GIT_CONFIG_*` values, so command-scope entries are only this process's
+    hardening options and may be ignored here.
+    """
+    res = run_git(
+        git_repo,
+        "config",
+        "--includes",
+        "--show-scope",
+        "-z",
+        "--get-regexp",
+        r"^hook\.",
+        text=False,
+    )
+    if res.returncode not in (0, 1):
+        die(f"Cannot read the Git configuration of {git_repo}; refusing to move a branch there")
+
+    fields = res.stdout.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 2:
+        die(f"Cannot parse the Git configuration of {git_repo}; refusing to move a branch there")
+
+    found: list[str] = []
+    for scope, entry in zip(fields[0::2], fields[1::2]):
+        if scope != b"command":
+            key = entry.split(b"\n", 1)[0].decode("utf-8", "replace")
+            found.append(scope.decode("ascii", "replace") + ":" + key)
+    if found:
+        listed = safe_text(", ".join(found[:6]))
+        die(
+            f"{git_repo} defines Git hooks in its own configuration ({listed}); repository configuration "
+            "can re-enable hooks that pm_ctl switches off, so `merge` will not move a branch there. Remove "
+            "the hook.* settings, or integrate in a repository only the orchestrator can write"
+        )
 
 
 EXPORT_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -1494,6 +1535,7 @@ def merge_task(
         emit_audit(conn, "task_merged", {"task_id": args.task_id, "commit_sha": args.sha, "merge_seq": seq, "git": True, "ref": ref_name})
 
         ensure_branch_not_checked_out(repo_str, args.ff_branch)
+        ensure_no_repository_hooks(repo_str)
         cas_attempted = True
         adv = run_git(
             repo_str, "-c", "core.logAllRefUpdates=always", "update-ref", "-m", f"pm_ctl:merge:{intent_token}",

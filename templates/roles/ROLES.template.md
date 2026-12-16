@@ -15,9 +15,9 @@ when initializing a Ceremony-Level-2 or Level-3 project:
      trait signatures, workspace manifests, and lint/ratchet tables before
      parallel workstreams fan out.
 3. **`workstream-implementer` (`TIER_CORE_SYSTEMS` or `TIER_BOUNDED_IMPL`, write-scoped to assigned worktree)**:
-   - Implements one claimed task (`pm_ctl.py claim`), runs local lints and
-     verification, and returns candidate commit SHA + test output.
-4. **`mechanical-worker` (`TIER_MECHANICAL`, write-scoped to assigned worktree or ledger)**:
+   - Implements one task claimed for it by the orchestrator, runs local lints
+     and verification, and returns candidate commit SHA + test output.
+4. **`mechanical-worker` (`TIER_MECHANICAL`, write-scoped to assigned worktree or `pm/ledger/` notes, never `pm/state/`)**:
    - Executes deterministic table transcription, formatting/lint cleanup, log
      extraction, and artifact transfers without changing public interfaces or
      `unsafe` invariants.
