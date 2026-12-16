@@ -169,11 +169,12 @@ AI-assisted security review before release. Human review of the original
 workflow and schema: James Morris has reviewed it.
 
 Schema version 2 and the hardened controller, redactor, and calibrator respond
-to a multi-model static security review of commit `150d8f3` run on 2026-12-15
-(three scanning models, two of them unlisted, plus a consolidation pass; 17
-findings). The fixes were written by claude-fable-5.2 in GitHub Copilot CLI and
-reviewed by gemini-4-neon over five rounds; the last round reported no
-remaining defects. A final claude-opus-5.5 security review found the
-repository-configured hook bypass fixed here; an unlisted model implemented the
-guard, regression coverage, and release policies in GitHub Copilot CLI. Human
-review of this remediation branch remains pending before v0.1.0.
+to a Rhyolite multi-model static security scan of commit `150d8f3` run on
+2026-12-15 (scans by Unlisted-1, Unlisted-2, and gemini-4-neon; consolidation
+by claude-fable-5.2; 17 findings). The Rhyolite remediation was written by
+claude-fable-5.2 in GitHub Copilot CLI and reviewed by gemini-4-neon over five
+rounds; the last round reported no remaining defects. A final
+claude-opus-5.5 security review found the repository-configured hook bypass
+fixed here; Unlisted-1 implemented the guard, regression coverage, and release
+policies in GitHub Copilot CLI. James Morris reviewed the remediation branch
+and approved it for push on 2026-12-15.
