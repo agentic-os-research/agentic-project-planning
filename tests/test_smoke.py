@@ -485,6 +485,13 @@ class PmControllerLifecycleTests(unittest.TestCase):
         gen_evil = self._claim("TEVIL")
         self._ctl_expect_fail(*self._verify_args("TEVIL", gen_evil, crafted), "--workdir", str(repo), "--require-git", reason="both a file and a directory")
         self.assertEqual(list(victim.iterdir()), [])
+        # Malformed entries and a missing directory are refused with a message, not a traceback.
+        empty_link = git_in(b"", "hash-object", "-w", "--stdin")
+        bad_link = git_in(b"", "commit-tree", "-m", "bad link", git_in(f"120000 blob {empty_link}\tlink\n".encode(), "mktree"))
+        out = self._ctl_expect_fail(*self._verify_args("TEVIL", gen_evil, bad_link), "--workdir", str(repo), "--require-git", reason="malformed symlink")
+        self.assertNotIn("Traceback", out)
+        out = self._ctl_expect_fail(*self._verify_args("TEVIL", gen_evil, cand), "--workdir", str(repo / "missing"), reason="does not exist")
+        self.assertNotIn("Traceback", out)
 
         # Verification that was never bound to Git cannot authorise a Git merge.
         self._task("TU")
@@ -535,6 +542,47 @@ class PmControllerLifecycleTests(unittest.TestCase):
         self.assertEqual(self._sql("SELECT status FROM tasks WHERE id = 'TG'"), [("REVIEWING",)])
         self.assertIn('"merge_intent_released"', self.audit.read_text(encoding="utf-8"))
         self._land("AFTER", oid(40))
+
+    def test_git_runs_no_program_named_by_repository_configuration(self) -> None:
+        repo, _base, _bad, cand = self._repo()
+        marker = Path(self.td.name) / "program-ran"
+        helper = Path(self.td.name) / "helper.sh"
+        helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+        helper.chmod(0o755)
+        # A commit that carries a signature header, recorded in the branch's reflog.
+        tree = self._git(repo, "rev-parse", f"{cand}^{{tree}}")
+        raw = (
+            f"tree {tree}\nparent {cand}\nauthor T <t@example.org> 1 +0000\ncommitter T <t@example.org> 1 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        )
+        signed = subprocess.run(["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"], input=raw, capture_output=True, text=True, check=True).stdout.strip()
+        self._git(repo, "-c", "core.logAllRefUpdates=always", "update-ref", "-m", "pm_ctl:merge:tok", "refs/heads/main", signed)
+        # The repository asks Git to verify signatures with, and to fetch missing objects through, the helper.
+        for key, value in (
+            ("log.showSignature", "true"),
+            ("gpg.program", str(helper)),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
+            ("remote.origin.url", f"ext::{helper}"),
+            ("protocol.ext.allow", "always"),
+            ("protocol.allow", "always"),
+            ("core.sshCommand", str(helper)),
+        ):
+            subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+
+        spec = importlib.util.spec_from_file_location("pm_ctl_under_test", PM_CTL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.inspect_reflog_token(str(repo), "refs/heads/main", "tok"), (True, True))
+        with self.assertRaises(SystemExit):
+            module.require_commit(str(repo), "1" * 40)
+        self.assertFalse(module.is_ancestor(str(repo), "3" * 40, signed))
+        subprocess.run(["git", "-C", str(repo), "config", "remote.origin.url", "ssh://example.invalid/x.git"], check=True)
+        self._task("TMISSING")
+        gen = self._claim("TMISSING")
+        self._ctl_expect_fail(*self._verify_args("TMISSING", gen, "2" * 40), "--workdir", str(repo), "--require-git", reason="is not a commit object")
+        self.assertFalse(marker.exists(), "Git ran a program named by the repository's configuration")
 
     def test_interrupted_merge_is_settled_from_the_reflog_on_retry(self) -> None:
         repo, _base, _bad, cand = self._repo()
@@ -855,12 +903,26 @@ class RedactorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "a.txt").write_text(b64(b"secret") + "\n", encoding="utf-8")
             self.assertNotEqual(self._redact(td, "--dry-run", regex="secret").returncode, 0)
+        for label, data in (
+            ("padded base64", "x ZmFibGU= y\n"),
+            ("unpadded base64", 'k="ZmFibGU"\n'),
+            ("base64 after a path", "x/ZmFibGU=\n"),
+            ("hexadecimal", "id 6661626c65 end\n"),
+        ):
+            with self.subTest(f"five-letter identifier as {label}"), tempfile.TemporaryDirectory() as td:
+                (Path(td) / "a.txt").write_text(data, encoding="utf-8")
+                self.assertNotEqual(self._redact(td, "--dry-run", regex=r"\bfable\b").returncode, 0)
 
         # Large awkward inputs are inspected in linear time: one megabyte-long token, and
         # thousands of malformed JSON-like fragments after a prefix.
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "blob.txt").write_text("abcd1234" * 60000 + "\n", encoding="utf-8")
             (Path(td) / "noise.log").write_text("x " + "[1,2,3} " * 60000 + "\n", encoding="utf-8")
+            # Nested base64 full of '/' separators must not multiply the work at each layer.
+            layered = b"a\xc3\xbf" * 8000
+            for _ in range(3):
+                layered = base64.b64encode(layered)
+            (Path(td) / "layers.txt").write_bytes(layered)
             res = self._redact(td, "--dry-run")
             self.assertEqual(res.returncode, 0, res.stderr)
 
@@ -869,7 +931,9 @@ class RedactorTests(unittest.TestCase):
             (Path(td) / "notes.md").write_text(
                 "audited_through_seq=3 see scripts/calibrate-usage-telemetry.py and templates/ADR-000.template.md\n"
                 "sha256 d3ba8b814eb0a23236ad378db9fccdce8557762839d9849bdaf96a3b9ef759e2\n"
-                "session fe86e15c-fed3-479d-abd8-9b1b56bb9a6b PmControllerLifecycleTests\n",
+                "session fe86e15c-fed3-479d-abd8-9b1b56bb9a6b PmControllerLifecycleTests\n"
+                "MyServiceEndpointV2=https://example.com/api?NextPageTokenIdV123=abc\n"
+                'defaultTimeoutMsV20=5000 dataTestIdentifierV2="x"\n',
                 encoding="utf-8",
             )
             res = self._redact(td, "--dry-run")

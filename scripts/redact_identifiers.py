@@ -70,11 +70,14 @@ DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_DECODE_DEPTH = 4
 MAX_ESCAPE_LAYERS = 8
 MAX_JSON_NESTING = 8
-MAX_DECODE_ATTEMPTS = 2_000_000
 
-BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
+# Padding counts only at the end of a token: the '=' of `name=value` is not padding.
+BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}(?:={1,2}(?![A-Za-z0-9+/_=-]))?")
+BASE64_SHORT = re.compile(
+    r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{4,7}(?:={1,2}(?![A-Za-z0-9+/_=-]))?(?![A-Za-z0-9+/_-])"
+)
 BASE64_LINE = re.compile(r"[A-Za-z0-9+/_-]{4,}={0,2}")
-HEX_RUN = re.compile(r"(?:[0-9A-Fa-f]{2}[ :]?){6,}")
+HEX_RUN = re.compile(r"(?:[0-9A-Fa-f]{2}[ :]?){3,}")
 # String escapes of JSON and common languages, decoded wherever they appear in the
 # text: a JSON fragment after a log prefix, a string literal in source code, JSON
 # serialized inside a JSON string (one layer per pass).
@@ -98,8 +101,9 @@ class Limits:
     max_file_bytes: int
     max_total_bytes: int
     allow_undecodable_base64: bool
-    attempts: int = 0
     total_bytes: int = 0
+    decoded_bytes: int = 0
+    decode_budget: int = 1 << 62
 
 
 @dataclass
@@ -282,24 +286,28 @@ def encode_supported_text(text: str, encoding: str) -> bytes:
     return text.encode(encoding)
 
 
-def base64_candidates(text: str) -> list[tuple[str, bool]]:
-    """Return (token, primary) pairs worth decoding.
+def base64_candidates(text: str) -> list[tuple[str, bool, int]]:
+    """Return (token, primary, group) triples worth decoding.
 
     Primary tokens are whole runs and blocks wrapped at a uniform width, as an
     encoder produces. Derived tokens (suffixes after a separator, shifted
     alignments, chunks re-joined across irregular line breaks or spaces) recover
     a payload hidden in neighbouring text; they are searched but, being guesses,
-    never trigger the fail-closed "cannot inspect" rule.
+    never trigger the fail-closed "cannot inspect" rule. Tokens derived from the
+    same run share a group number.
     """
-    found: list[tuple[str, bool]] = []
+    found: list[tuple[str, bool, int]] = []
     seen: set[str] = set()
+    group = 0
 
     def add(token: str, primary: bool) -> None:
-        if len(token.rstrip("=")) >= 8 and token not in seen:
+        if len(token.rstrip("=")) >= 4 and token not in seen:
             seen.add(token)
-            found.append((token, primary))
+            found.append((token, primary, group))
 
     def add_with_variants(run: str, primary: bool) -> None:
+        nonlocal group
+        group += 1
         add(run, primary)
         # A run can absorb a non-base64 prefix that ends in '/', '-' or '_' (URL
         # paths, flag names); every suffix after such a separator is a candidate.
@@ -349,6 +357,18 @@ def base64_candidates(text: str) -> list[tuple[str, bool]]:
     return found
 
 
+def short_payloads(text: str) -> bytes:
+    """Decode every stand-alone short token (3 to 5 bytes) into one newline-separated blob.
+
+    Short identifiers encode to short tokens that look like ordinary words, so
+    there are far too many to inspect one by one; searching one blob is cheap.
+    """
+    parts: list[bytes] = []
+    for match in BASE64_SHORT.finditer(text):
+        parts.extend(decode_base64_token(match.group(0)))
+    return b"\n".join(parts)
+
+
 def hex_payloads(text: str) -> list[bytes]:
     """Decode hexadecimal runs (`73 65 63...`, `73:65:63...`, `736563...`) into bytes."""
     payloads: list[bytes] = []
@@ -356,14 +376,14 @@ def hex_payloads(text: str) -> list[bytes]:
         digits = re.sub(r"[ :]", "", match.group(0))
         if len(digits) % 2:
             digits = digits[:-1]
-        if len(digits) >= 12:
+        if len(digits) >= 6:
             payloads.append(bytes.fromhex(digits))
     return payloads
 
 
 def decode_base64_token(token: str) -> list[bytes]:
     unpadded = token.rstrip("=")
-    if len(unpadded) < 8:
+    if len(unpadded) < 4:
         return []
     decoded: list[bytes] = []
     for trim in (0, 1) if len(unpadded) % 4 == 1 else (0,):
@@ -407,17 +427,10 @@ def payload_texts(payload: bytes) -> list[str]:
 def looks_like_deliberate_base64(token: str) -> bool:
     """Tell encoded binary apart from paths, identifiers and hex digests.
 
-    Random base64 mixes upper case, lower case and digits evenly; file paths,
-    hyphenated names and hexadecimal digests do not.
+    Long random base64 mixes upper case, lower case and digits evenly; file
+    paths, hyphenated or camel-case names and hexadecimal digests do not.
     """
     body = token.rstrip("=")
-    if len(body) < 16:
-        return False
-    mixed_case = any(ch.isupper() for ch in body) and any(ch.islower() for ch in body)
-    if token.endswith("=") and len(token) % 4 == 0:
-        # Padding alone is not enough: `some_name=` in code or configuration
-        # also ends in '=' at a multiple of four.
-        return mixed_case and any(ch.isdigit() or ch in "+/" for ch in body)
     if len(body) < 32:
         return False
     upper = sum(ch.isupper() for ch in body) / len(body)
@@ -441,30 +454,33 @@ def encoded_content_contains_scrub(
     pattern: re.Pattern[str], text: str, limits: Limits, depth: int = 0
 ) -> bool:
     """Return True if an encoded payload in `text` matches; raise if it cannot be inspected."""
-    work: list[tuple[bytes, bool, bool]] = []
-    for token, primary in base64_candidates(text):
-        limits.attempts += 1
-        if limits.attempts > MAX_DECODE_ATTEMPTS:
-            raise UnsupportedContentError("Too many encoded candidates to inspect")
+    if payload_matches(pattern, short_payloads(text)):
+        return True
+
+    work: list[tuple[bytes, bool, bool, int]] = []
+    for token, primary, group in base64_candidates(text):
         deliberate = primary and looks_like_deliberate_base64(token)
         long_primary = primary and len(token.rstrip("=")) >= 16
         for payload in decode_base64_token(token):
-            work.append((payload, deliberate, long_primary))
+            work.append((payload, deliberate, long_primary, group))
     for payload in hex_payloads(text):
-        limits.attempts += 1
-        if limits.attempts > MAX_DECODE_ATTEMPTS:
-            raise UnsupportedContentError("Too many encoded candidates to inspect")
-        work.append((payload, False, False))
+        work.append((payload, False, False, 0))
 
-    for payload, deliberate, long_primary in work:
-        try:
+    # Payloads of the current run that were already inspected in depth. A suffix of
+    # one of them is still searched, but not decoded further: without this, nested
+    # encodings with many separators multiply the work at every layer.
+    covered: list[bytes] = []
+    covered_group = -1
+    for payload, deliberate, long_primary, group in work:
+        limits.decoded_bytes += len(payload) + 1
+        if limits.decoded_bytes > limits.decode_budget:
+            raise UnsupportedContentError("Too much encoded content to inspect")
+        if long_primary:
             check_opaque(payload)
-        except OpaqueContentError:
-            if long_primary:
-                raise
-            continue
         if payload_matches(pattern, payload):
             return True
+        if len(payload) < 6:
+            continue
         texts = payload_texts(payload)
         if not texts:
             if deliberate and not limits.allow_undecodable_base64:
@@ -473,18 +489,24 @@ def encoded_content_contains_scrub(
                     "(remove it, or pass --allow-undecodable-base64 to accept the risk)"
                 )
             continue
+        if any(text_matches(pattern, decoded) for decoded in texts):
+            return True
+        if group != covered_group:
+            covered, covered_group = [], group
+        if group and any(payload in done for done in covered):
+            continue
+        covered.append(payload)
         for decoded in texts:
-            if text_matches(pattern, decoded):
-                return True
             if json_text_contains_scrub(pattern, decoded, limits, depth + 1):
                 return True
             if depth + 1 >= MAX_DECODE_DEPTH:
                 # Text that is still encoded after this many layers was nested on purpose.
                 if any(
                     payload_texts(inner)
-                    for nested, _ in base64_candidates(decoded)
+                    for nested, _, _ in base64_candidates(decoded)
                     for inner in decode_base64_token(nested)
-                ) or any(payload_texts(inner) for inner in hex_payloads(decoded)):
+                    if len(inner) >= 6
+                ) or any(payload_texts(inner) for inner in hex_payloads(decoded) if len(inner) >= 6):
                     raise UnsupportedContentError("Encoded content nests too deeply to inspect")
                 continue
             if encoded_content_contains_scrub(pattern, decoded, limits, depth + 1):
@@ -542,6 +564,9 @@ def content_problem(
 ) -> tuple[str | None, list[object] | None]:
     """Return (problem, parsed JSON documents) for one file's text."""
     documents = parse_json_documents(name, text)
+    # Bound the decoding work for this file; hostile nesting fails closed instead of stalling.
+    limits.decoded_bytes = 0
+    limits.decode_budget = 256 * len(text) + (16 << 20)
     if text_matches(pattern, text):
         return ("Scrub regex still matches file content", documents)
     if encoded_content_contains_scrub(pattern, text, limits):

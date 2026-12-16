@@ -357,8 +357,15 @@ def export_audit(db_path: Path, schema_path: Path, audit_path: Path | None) -> i
 
 
 # ---------------------------------------------------------------------------
-# Git: plumbing only, with hooks, helpers, replacement objects and ambient
-# configuration disabled, so repository content cannot run code as this process.
+# Git: plumbing only. A repository's own configuration can name programs for Git
+# to run (hooks, filesystem monitors, signature verifiers, SSH and remote
+# helpers used when a partial clone fetches a missing object). Every known route
+# is switched off here, by command-line configuration that outranks the
+# repository's and by environment variables that outrank configuration, so that
+# repository content cannot run code as this process. Git has no switch that
+# ignores repository configuration altogether, so treat this as defence in depth
+# and keep the integration repository's configuration writable only by the
+# orchestrator.
 # ---------------------------------------------------------------------------
 
 GIT_HARDENING = (
@@ -367,8 +374,27 @@ GIT_HARDENING = (
     "-c", "core.untrackedCache=false",
     "-c", "core.attributesFile=/dev/null",
     "-c", "core.pager=cat",
+    "-c", "core.sshCommand=false",
+    "-c", "core.gitProxy=false",
+    "-c", "core.askPass=false",
+    "-c", "core.editor=false",
+    "-c", "credential.helper=",
     "-c", "gc.auto=0",
     "-c", "maintenance.auto=false",
+    "-c", "log.showSignature=false",
+    "-c", "gpg.program=false",
+    "-c", "gpg.ssh.program=false",
+    "-c", "gpg.x509.program=false",
+    "-c", "protocol.allow=never",
+    "-c", "protocol.ext.allow=never",
+    "-c", "protocol.file.allow=never",
+    "-c", "protocol.git.allow=never",
+    "-c", "protocol.http.allow=never",
+    "-c", "protocol.https.allow=never",
+    "-c", "protocol.ssh.allow=never",
+    "-c", "submodule.recurse=false",
+    "-c", "fetch.recurseSubmodules=false",
+    "-c", "status.submoduleSummary=false",
 )
 
 
@@ -382,6 +408,14 @@ def git_env() -> dict[str, str]:
             "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
+            # Never fetch a missing object from a configured remote, and allow no transport at all.
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_ALLOW_PROTOCOL": "pm-ctl-no-transport",
+            "GIT_PROTOCOL_FROM_USER": "0",
+            "GIT_SSH_COMMAND": "false",
+            "GIT_ASKPASS": "false",
+            "GIT_EDITOR": "false",
+            "GIT_PAGER": "cat",
             "LC_ALL": "C",
         }
     )
@@ -427,7 +461,10 @@ def inspect_reflog_token(git_repo: str, ref_name: str, token: str) -> tuple[bool
     have been expired), so it is reported as unreadable.
     """
     marker = f"pm_ctl:merge:{token}"
-    res = run_git(git_repo, "log", "-g", "--format=%gs", "--end-of-options", ref_name)
+    res = run_git(
+        git_repo, "log", "-g", "--format=%gs", "--no-show-signature", "--no-patch", "--no-notes",
+        "--no-decorate", "--no-mailmap", "--no-color", "--end-of-options", ref_name,
+    )
     if res.returncode != 0 or not res.stdout:
         return (False, False)
     return (True, any(line.strip() == marker for line in res.stdout.splitlines()))
@@ -523,6 +560,8 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
                             target = proc.stdout.read(size)
                             if len(target) != size:
                                 die(f"Truncated object while exporting {safe_text(rel)}")
+                            if not target or b"\0" in target:
+                                die(f"Commit contains a malformed symlink at {safe_text(rel)}")
                             os.symlink(os.fsdecode(target), parts[-1], dir_fd=dir_fd)
                         else:
                             fd = os.open(
@@ -541,6 +580,8 @@ def export_commit_tree(repo: str | Path, sha: str, dest: Path) -> None:
                                     remaining -= len(chunk)
                     except FileExistsError:
                         die(f"Commit contains colliding paths at {safe_text(rel)}")
+                    except OSError as exc:
+                        die(f"Cannot export {safe_text(rel)}: {exc.strerror or exc}")
                 finally:
                     os.close(dir_fd)
                 if proc.stdout.read(1) != b"\n":
@@ -968,6 +1009,8 @@ def cmd_fail(args: argparse.Namespace) -> int:
 
 
 def run_verification(command: str, cwd: Path, sha: str, mode: str) -> None:
+    if not cwd.is_dir():
+        die(f"Verification directory {cwd} does not exist or is not a directory")
     env = dict(os.environ)
     env.update({"PM_VERIFY_SHA": sha, "PM_VERIFY_MODE": mode})
     res = subprocess.run(["sh", "-c", command], cwd=cwd, check=False, env=env)
@@ -1841,6 +1884,9 @@ def main() -> int:
         rc = 1
     except sqlite3.DatabaseError as exc:
         print(f"Ledger error: {exc}", file=sys.stderr)
+        rc = 1
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         rc = 1
     finally:
         if args.cmd not in ("status", "audit-export"):

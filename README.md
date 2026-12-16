@@ -130,9 +130,13 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   orchestrator's privileges. Isolating untrusted code or PoCs requires OS/VM
   sandboxes on separate scratch hosts.
 - **Git Integration Limits**: `pm_ctl.py` reads candidates with Git plumbing and
-  disables hooks and helpers for its own Git commands, but workers that share
-  the repository's Git directory can still move branches themselves. Integrate
-  in a repository only the orchestrator can write (ideally bare). `verify
+  switches off every route it knows by which a repository's configuration can
+  make Git run a program (hooks, filesystem monitors, signature verifiers, and
+  the transports a partial clone uses to fetch missing objects). Git has no
+  switch that ignores repository configuration entirely, so this is defence in
+  depth, and workers that share the repository's Git directory can still move
+  branches themselves. Integrate in a repository whose contents and
+  configuration only the orchestrator can write (ideally bare). `verify
   --in-place` and verification without `--require-git` do not bind the check to
   committed bytes; the mode used is stored with the task.
 - **Redactor Limits**: The redactor finds identifiers in plain, escaped,
