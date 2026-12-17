@@ -174,14 +174,19 @@ workflow and schema: James Morris has reviewed it.
 Schema version 2 and the hardened controller, redactor, and calibrator respond
 to a Rhyolite multi-model static security scan of commit `150d8f3` run on
 2026-12-15 (scans by Unlisted-1, Unlisted-2, and gemini-4-neon; consolidation
-by claude-fable-5.2; 17 findings). The Rhyolite remediation was written by
-claude-fable-5.2 in GitHub Copilot CLI and reviewed by gemini-4-neon over five
-rounds; the last round reported no remaining defects. A final
+by Unlisted-1, which took over after the provider refused the planned
+consolidator, claude-fable-5.2; 17 findings). The Rhyolite remediation was
+written by claude-fable-5.2 in GitHub Copilot CLI and reviewed by gemini-4-neon
+over five rounds; the last round reported no remaining defects. A final
 claude-opus-5.5 security review found the repository-configured hook bypass
 fixed here; Unlisted-1 implemented the guard, regression coverage, and release
 policies in GitHub Copilot CLI. James Morris reviewed the remediation branch
 and approved it for push on 2026-12-15.
 
 The reusable `repo-security-review` skill was extracted from that release
-workflow by Unlisted-1 in GitHub Copilot CLI. Human review of the extracted
-skill: pending.
+workflow by Unlisted-1 in GitHub Copilot CLI and reviewed by claude-opus-5.5,
+which found no issues. Human review of the extracted skill: pending.
+
+On 2026-12-16, claude-opus-5.5 in GitHub Copilot CLI corrected the
+consolidation credit above, which previously named claude-fable-5.2, after
+checking the scan's run records.
