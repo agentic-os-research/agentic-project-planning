@@ -47,6 +47,12 @@ five repeatable places:
   drift audit blocks every other merge until bounded remediation lands and a
   newer audit passes. The next milestone opens only on a
   `CONTINUE` decision recorded after the previous one is `COMPLETED`.
+- **Verification Guidance (`templates/VERIFY.template.md`, `templates/REVIEW.template.md`, `templates/OUTCOMES.template.md`)**:
+  An acceptance map from what the project must do to the check that shows it,
+  a harness kept out of reach of the changes it judges, a demonstration that
+  each check can fail, kept output for every verification run, and a register
+  of what got past the checks. These are procedures for the orchestrator and
+  the human; the controller does not enforce them.
 - **Deterministic Identifier Redactor (`scripts/redact_identifiers.py`)**:
   Replaces confidential or non-public model/environment identifiers with stable
   `Unlisted-1..N` aliases in staged text exports, then refuses to write if the
@@ -65,8 +71,10 @@ five repeatable places:
   — Reusable final repository security review, remediation, policy, and
   publication-gate workflow.
 - [GUIDE.md](GUIDE.md) — Engineering handbook covering prompt-cache crossover
-  math, run-length stratification, efficacy vs. efficiency metrics, and merge
-  protocols.
+  math, run-length stratification, efficacy vs. efficiency metrics, merge
+  protocols, and verification engineering with the commands it uses.
+- [UPGRADING.md](UPGRADING.md) — Adopting a newer version of the skill in an
+  existing project, pinning an installed checkout, and migrating a ledger.
 - [SECURITY.md](SECURITY.md) — Supported versions, private reporting, and the
   non-production threat model.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution workflow, validation,
@@ -79,6 +87,9 @@ five repeatable places:
   - [templates/PLAN.template.md](templates/PLAN.template.md)
   - [templates/ADR-000.template.md](templates/ADR-000.template.md)
   - [templates/HANDOFF.template.md](templates/HANDOFF.template.md)
+  - [templates/VERIFY.template.md](templates/VERIFY.template.md)
+  - [templates/REVIEW.template.md](templates/REVIEW.template.md)
+  - [templates/OUTCOMES.template.md](templates/OUTCOMES.template.md)
   - [templates/roles/ROLES.template.md](templates/roles/ROLES.template.md)
   - `templates/pm-schema.sql` & `templates/plan-spec.example.json`
 - `tests/test_smoke.py` — Automated verification of telemetry math, CSV/JSONL
@@ -122,6 +133,12 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
 
 `ln -s /path/to/agentic-project-planning <SKILLS_DIR>/agentic-project-planning`
 
+The linked checkout is live: every agent session reads `SKILL.md` and runs
+`scripts/` from it. Switching its branch or editing it changes the skill for
+every project at once, so change the skill in a separate worktree. A project
+set up with an earlier version keeps working to its own documents until its
+human approves an upgrade; see [UPGRADING.md](UPGRADING.md).
+
 ## Maturity, Scope & Limitations
 
 - **Maturity**: Extracted during the scoping, architecture-review, and control-plane
@@ -138,6 +155,15 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
   database cannot authenticate, and `verification_cmd` runs with the
   orchestrator's privileges. Isolating untrusted code or PoCs requires OS/VM
   sandboxes on separate scratch hosts.
+- **Verification Guidance Is Procedural**: The acceptance map, the harness
+  kept outside worker trees, the demonstration that a check can fail, the kept
+  output, the classification of failed verifications, and the outcome register
+  are procedures in [SKILL.md](SKILL.md) and the templates. `pm_ctl.py` records
+  a verification for a commit and the mode it was obtained in; a record-only
+  verification ran nothing here. It does not check that the check could fail,
+  where the files it ran came from, that its output was kept, or that a
+  failure was classified before a retry. The guidance has been exercised on
+  disposable trial projects and not yet on a real one.
 - **Git Integration Limits**: `verify --require-git` reads a candidate through
   a private Git directory of its own, so the candidate repository's
   configuration and hooks are never consulted. Moving the target branch
@@ -190,3 +216,27 @@ which found no issues. Human review of the extracted skill: pending.
 On 2026-12-16, claude-opus-5.5 in GitHub Copilot CLI corrected the
 consolidation credit above, which previously named claude-fable-5.2, after
 checking the scan's run records.
+
+The verification guidance (the verification conditions in `SKILL.md`, section
+5 of `GUIDE.md`, `UPGRADING.md`, and the `VERIFY`, `REVIEW`, and `OUTCOMES`
+templates) applies lessons from
+https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/
+to this workflow. claude-fable-5.2 wrote it in GitHub Copilot CLI on
+2026-12-17, from a plan that gpt-6.3-astra reviewed over four rounds. The same
+reviewer then reviewed the text itself over four rounds. The first three
+reported 17, 18, and 9 findings, each addressed in the next revision. The
+fourth confirmed those closed, reported two minor issues (one in the wording,
+one in a disposable trial driver), and judged the text ready for the owner to
+review once they were corrected, which they were. Two fresh agent sessions
+(models not recorded) each followed an earlier revision of the text to
+scaffold a trial project, one at Ceremony Level 3 and one at Level 2. They
+played every role and assumed every approval themselves, so they did not
+exercise independent review, the harness review, or the Phase 6 gates. Their
+findings about this change informed the revision; the gaps they found in the
+released workflow are left for a later change. The verification and adoption
+commands were run against disposable projects built with the released
+controller and schema, and the ledger-identification commands against ledgers
+built from earlier commits. That tests the commands, not the workflow as a
+whole, and the guidance has not been used on a real project. Human review:
+James Morris approved the plan's direction and scope; his review of this text
+is pending.
