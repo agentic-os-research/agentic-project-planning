@@ -166,6 +166,10 @@ Install into your agent platform's skill directory (`<SKILLS_DIR>`):
 
 ## How This Was Made
 
+On 2026-12-18 (UTC), claude-fable-5.2 in GitHub Copilot CLI documented the
+repository's architecture and conventions in `.github/copilot-instructions.md`.
+Human review of those instructions: pending.
+
 Written with AI assistance in GitHub Copilot CLI, primarily claude-opus-5.5,
 with independent AI reviews by claude-fable-5.2 and gpt-6.2-astra and an
 AI-assisted security review before release. Human review of the original
