@@ -1,0 +1,13 @@
+[Astra 6.3 + Copilot CLI]
+
+Conduct a review of the project development process, particularly over the past
+2-3 weeks, determine what kind of work consumed the most AIC & elapsed time,
+determine if there are any opportunities present to improve efficiency & project
+pace, especially with availability of newer models. Look for current / emerging
+best practices & consider this
+https://x.com/RLanceMartin/status/2130378291513299171 and referenced links. Look
+at two timeline scopes: immediate (what could be done in a few hours today and
+have us back working tomorrow) and medium-term (e.g. significant engineering
+process redesign at MVP 2.0, other suggestions?). Have Fable 5.2 review &
+iterate on a consensus with you as the decider.
+
