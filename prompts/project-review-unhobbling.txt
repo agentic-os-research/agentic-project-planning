@@ -1,4 +1,4 @@
-[Astra 6.3 + Copilot CLI]
+[Astra 6.3 + Copilot CLI. Edit to add a milestone from your own project and review model.]
 
 Conduct a review of the project development process, particularly over the past
 2-3 weeks, determine what kind of work consumed the most AIC & elapsed time,
@@ -8,6 +8,6 @@ best practices & consider this
 https://x.com/RLanceMartin/status/2130378291513299171 and referenced links. Look
 at two timeline scopes: immediate (what could be done in a few hours today and
 have us back working tomorrow) and medium-term (e.g. significant engineering
-process redesign at MVP 2.0, other suggestions?). Have Fable 5.2 review &
+process redesign at $MILESTONE, other suggestions?). Have $MODEL review &
 iterate on a consensus with you as the decider.
 
